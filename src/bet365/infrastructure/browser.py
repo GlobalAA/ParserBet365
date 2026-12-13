@@ -1,0 +1,328 @@
+import asyncio
+import itertools
+import os
+import random
+import shutil
+import sys
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+from typing import Any
+
+from patchright.async_api import (
+    Browser,
+    BrowserContext,
+    Locator,
+    Page,
+    async_playwright,
+)
+from patchright.async_api import Error as PlaywrightError
+from patchright.async_api import TimeoutError as PlaywrightTimeoutError
+
+from bet365.application.ports import DEFAULT_TYPE_DELAY_MS
+from bet365.domain.proxy import ProxyConfig
+from bet365.infrastructure.browser_actions import (
+    ElementBoundsError,
+    click_locator,
+    type_into_locator,
+)
+
+
+class BrowserLaunchError(Exception):
+    pass
+
+
+def _find_chrome_executable(configured_path: Path | None) -> Path:
+    if configured_path is not None:
+        if configured_path.is_file():
+            return configured_path
+        raise BrowserLaunchError(f"Chrome не знайдено за шляхом: {configured_path}")
+
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        for env_var in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            base = os.environ.get(env_var)
+            if base:
+                candidates.append(
+                    Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"
+                )
+        for binary in ("chrome.exe", "chrome"):
+            found = shutil.which(binary)
+            if found:
+                candidates.append(Path(found))
+    elif sys.platform == "darwin":
+        candidates.append(
+            Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        )
+    else:
+        for binary in ("google-chrome", "google-chrome-stable", "chromium"):
+            found = shutil.which(binary)
+            if found:
+                candidates.append(Path(found))
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+
+    raise BrowserLaunchError(
+        "Не вдалося знайти Google Chrome. Вкажіть BET365_CHROME_PATH у .env"
+    )
+
+
+async def _stop_process(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is not None:
+        return
+    with suppress(TimeoutError):
+        await asyncio.wait_for(process.wait(), timeout=2)
+    if process.returncode is None:
+        process.terminate()
+        with suppress(TimeoutError):
+            await asyncio.wait_for(process.wait(), timeout=3)
+    if process.returncode is None:
+        process.kill()
+
+
+class PatchrightSession:
+    def __init__(
+        self,
+        browser: Browser,
+        proxy: ProxyConfig | None = None,
+    ) -> None:
+        self._browser = browser
+        self._proxy = proxy
+        self._closed = asyncio.Event()
+        self._auth_pages: set[Page] = set()
+        self._auth_contexts: set[BrowserContext] = set()
+        self._background_tasks: set[asyncio.Task[None]] = set()
+        browser.on("disconnected", lambda _: self._closed.set())
+
+    def _spawn(self, coro: Coroutine[object, object, None]) -> None:
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _ensure_proxy_auth(self, page: Page) -> None:
+        if self._proxy is None or not self._proxy.has_auth or page in self._auth_pages:
+            return
+
+        self._auth_pages.add(page)
+        proxy = self._proxy
+        cdp = await page.context.new_cdp_session(page)
+        await cdp.send(
+            "Fetch.enable",
+            {
+                "patterns": [{"urlPattern": "*", "requestStage": "Request"}],
+                "handleAuthRequests": True,
+            },
+        )
+
+        async def _continue_request(params: dict[str, Any]) -> None:
+            with suppress(PlaywrightError):
+                await cdp.send(
+                    "Fetch.continueRequest",
+                    {"requestId": params["requestId"]},
+                )
+
+        async def _continue_auth(params: dict[str, Any]) -> None:
+            challenge = params.get("authChallenge") or {}
+            # Передаємо облікові дані лише самому проксі, щоб не розкривати їх сайтам
+            if challenge.get("source") == "Proxy":
+                auth_response: dict[str, str] = {
+                    "response": "ProvideCredentials",
+                    "username": proxy.username or "",
+                    "password": proxy.password or "",
+                }
+            else:
+                auth_response = {"response": "Default"}
+
+            with suppress(PlaywrightError):
+                await cdp.send(
+                    "Fetch.continueWithAuth",
+                    {
+                        "requestId": params["requestId"],
+                        "authChallengeResponse": auth_response,
+                    },
+                )
+
+        cdp.on(
+            "Fetch.requestPaused",
+            lambda params: self._spawn(_continue_request(params)),
+        )
+        cdp.on(
+            "Fetch.authRequired",
+            lambda params: self._spawn(_continue_auth(params)),
+        )
+
+    async def _active_page(self) -> Page:
+        context = (
+            self._browser.contexts[0]
+            if self._browser.contexts
+            else await self._browser.new_context()
+        )
+        if (
+            self._proxy is not None
+            and self._proxy.has_auth
+            and context not in self._auth_contexts
+        ):
+            self._auth_contexts.add(context)
+            context.on(
+                "page",
+                lambda new_page: self._spawn(self._ensure_proxy_auth(new_page)),
+            )
+        page = context.pages[0] if context.pages else await context.new_page()
+        await self._ensure_proxy_auth(page)
+        return page
+
+    async def _with_page[T](
+        self,
+        operation: Callable[[Page], Awaitable[T]],
+        *,
+        default: T,
+    ) -> T:
+        if self._closed.is_set():
+            return default
+        try:
+            page = await self._active_page()
+            return await operation(page)
+        except PlaywrightError:
+            if self._closed.is_set():
+                return default
+            raise
+
+    async def _wait_and_click(
+        self,
+        target: Locator,
+        timeout_ms: int,
+        delay_before_click: tuple[float, float] | None,
+    ) -> bool:
+        await target.wait_for(state="visible", timeout=timeout_ms)
+        if delay_before_click is not None:
+            await asyncio.sleep(random.uniform(*delay_before_click))
+            if self._closed.is_set():
+                return False
+        await click_locator(target)
+        return True
+
+    async def open_page(self, url: str) -> None:
+        async def _action(page: Page) -> None:
+            await page.goto(url, wait_until="domcontentloaded")
+
+        await self._with_page(_action, default=None)
+
+    async def click(
+        self,
+        selector: str,
+        timeout_ms: int = 10_000,
+        delay_before_click: tuple[float, float] | None = None,
+    ) -> None:
+        async def _action(page: Page) -> None:
+            target = page.locator(selector).first
+            await self._wait_and_click(target, timeout_ms, delay_before_click)
+
+        await self._with_page(_action, default=None)
+
+    async def click_if_visible(
+        self,
+        container_selector: str,
+        target_selector: str,
+        timeout_ms: int = 10_000,
+        delay_before_click: tuple[float, float] | None = None,
+    ) -> bool:
+        async def _action(page: Page) -> bool:
+            target = page.locator(container_selector).locator(target_selector).first
+            try:
+                return await self._wait_and_click(
+                    target, timeout_ms, delay_before_click
+                )
+            except (PlaywrightTimeoutError, ElementBoundsError):
+                return False
+
+        return await self._with_page(_action, default=False)
+
+    async def type_text(
+        self,
+        selector: str,
+        text: str,
+        timeout_ms: int = 10_000,
+        delay_range_ms: tuple[float, float] = DEFAULT_TYPE_DELAY_MS,
+        clear_first: bool = False,
+    ) -> None:
+        async def _action(page: Page) -> None:
+            target = page.locator(selector).first
+            await target.wait_for(state="visible", timeout=timeout_ms)
+            await type_into_locator(
+                target,
+                text,
+                delay_range_ms=delay_range_ms,
+                clear_first=clear_first,
+            )
+
+        await self._with_page(_action, default=None)
+
+    async def wait_until_closed(self) -> None:
+        await self._closed.wait()
+
+
+class PatchrightBrowser:
+    def __init__(
+        self,
+        chrome_path: Path | None = None,
+        cdp_port_start: int = 9000,
+        connect_delay_seconds: float = 5.0,
+    ) -> None:
+        self._chrome_path = chrome_path
+        self._ports = itertools.count(cdp_port_start)
+        self._connect_delay_seconds = connect_delay_seconds
+
+    @asynccontextmanager
+    async def launch(
+        self,
+        user_data_dir: Path,
+        proxy: ProxyConfig | None = None,
+    ) -> AsyncGenerator[PatchrightSession]:
+        resolved_dir = user_data_dir.expanduser().resolve()
+        if not resolved_dir.is_dir():
+            raise BrowserLaunchError(f"Папку профілю не знайдено: {resolved_dir}")
+
+        executable = _find_chrome_executable(self._chrome_path)
+        port = next(self._ports)
+        args = [
+            str(executable),
+            f"--remote-debugging-port={port}",
+            f"--user-data-dir={resolved_dir}",
+        ]
+        if proxy is not None:
+            if proxy.has_auth and proxy.scheme in {"socks4", "socks5"}:
+                raise BrowserLaunchError(
+                    "Chrome не підтримує авторизацію для SOCKS-проксі. "
+                    "Використовуйте HTTP/HTTPS проксі з авторизацією або SOCKS без авторизації"
+                )
+            args.append(f"--proxy-server={proxy.server}")
+
+        process = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await asyncio.sleep(self._connect_delay_seconds)
+            if process.returncode is not None:
+                raise BrowserLaunchError("Chrome завершився до підключення через CDP")
+
+            async with async_playwright() as playwright:
+                try:
+                    browser = await playwright.chromium.connect_over_cdp(
+                        f"http://127.0.0.1:{port}"
+                    )
+                except (PlaywrightError, OSError) as error:
+                    raise BrowserLaunchError(
+                        f"Не вдалося підключитися до Chrome через CDP (порт {port}): {error}"
+                    ) from error
+
+                try:
+                    yield PatchrightSession(browser, proxy=proxy)
+                finally:
+                    with suppress(PlaywrightError, OSError):
+                        await browser.close()
+        finally:
+            await _stop_process(process)
