@@ -19,13 +19,19 @@ from patchright.async_api import (
 from patchright.async_api import Error as PlaywrightError
 from patchright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from bet365.application.ports import DEFAULT_TYPE_DELAY_MS
+from bet365.application.ports import (
+    DEFAULT_ACTION_TIMEOUT_MS,
+    DEFAULT_CLICK_DELAY_SECONDS,
+    DEFAULT_TYPE_DELAY_MS,
+    ElementNotFoundError,
+)
 from bet365.domain.proxy import ProxyConfig
 from bet365.infrastructure.browser_actions import (
     ElementBoundsError,
     click_locator,
     type_into_locator,
 )
+from bet365.infrastructure.socks5_bridge import Socks5BridgeError, socks5_bridge
 
 
 class BrowserLaunchError(Exception):
@@ -82,6 +88,33 @@ async def _stop_process(process: asyncio.subprocess.Process) -> None:
         process.kill()
 
 
+@asynccontextmanager
+async def _prepare_proxy(
+    proxy: ProxyConfig | None,
+) -> AsyncGenerator[ProxyConfig | None]:
+    if proxy is None:
+        yield None
+        return
+
+    if proxy.has_auth and proxy.scheme == "socks4":
+        raise BrowserLaunchError(
+            "Авторизація для SOCKS4-проксі не підтримується. "
+            "Використовуйте SOCKS5 або HTTP проксі"
+        )
+
+    if proxy.has_auth and proxy.scheme == "socks5":
+        try:
+            async with socks5_bridge(proxy) as local_proxy:
+                yield local_proxy
+        except (OSError, Socks5BridgeError) as error:
+            raise BrowserLaunchError(
+                f"Не вдалося запустити локальний SOCKS5-міст: {error}"
+            ) from error
+        return
+
+    yield proxy
+
+
 class PatchrightSession:
     def __init__(
         self,
@@ -96,6 +129,10 @@ class PatchrightSession:
         self._background_tasks: set[asyncio.Task[None]] = set()
         browser.on("disconnected", lambda _: self._closed.set())
 
+    @property
+    def is_closed(self) -> bool:
+        return self._closed.is_set()
+
     def _spawn(self, coro: Coroutine[object, object, None]) -> None:
         task = asyncio.create_task(coro)
         self._background_tasks.add(task)
@@ -108,13 +145,6 @@ class PatchrightSession:
         self._auth_pages.add(page)
         proxy = self._proxy
         cdp = await page.context.new_cdp_session(page)
-        await cdp.send(
-            "Fetch.enable",
-            {
-                "patterns": [{"urlPattern": "*", "requestStage": "Request"}],
-                "handleAuthRequests": True,
-            },
-        )
 
         async def _continue_request(params: dict[str, Any]) -> None:
             with suppress(PlaywrightError):
@@ -151,6 +181,13 @@ class PatchrightSession:
         cdp.on(
             "Fetch.authRequired",
             lambda params: self._spawn(_continue_auth(params)),
+        )
+        await cdp.send(
+            "Fetch.enable",
+            {
+                "patterns": [{"urlPattern": "*", "requestStage": "Request"}],
+                "handleAuthRequests": True,
+            },
         )
 
     async def _active_page(self) -> Page:
@@ -189,19 +226,59 @@ class PatchrightSession:
                 return default
             raise
 
-    async def _wait_and_click(
+    def _resolve_root(
         self,
-        target: Locator,
+        page: Page,
+        container_selector: str | None = None,
+        container_index: int = 0,
+    ) -> Page | Locator:
+        return (
+            page.locator(container_selector).nth(container_index)
+            if container_selector is not None
+            else page
+        )
+
+    def _resolve_locator(
+        self,
+        page: Page,
+        selector: str,
+        *,
+        index: int = 0,
+        container_selector: str | None = None,
+        container_index: int = 0,
+    ) -> Locator:
+        root = self._resolve_root(page, container_selector, container_index)
+        return root.locator(selector).nth(index)
+
+    async def _prepare_target(
+        self,
+        page: Page,
+        selector: str,
+        *,
+        index: int,
+        container_selector: str | None,
+        container_index: int,
         timeout_ms: int,
         delay_before_click: tuple[float, float] | None,
-    ) -> bool:
-        await target.wait_for(state="visible", timeout=timeout_ms)
+    ) -> Locator | None:
+        target = self._resolve_locator(
+            page,
+            selector,
+            index=index,
+            container_selector=container_selector,
+            container_index=container_index,
+        )
+        try:
+            await target.wait_for(state="visible", timeout=timeout_ms)
+        except PlaywrightTimeoutError as error:
+            raise ElementNotFoundError(f"Елемент не знайдено: {selector}") from error
+
         if delay_before_click is not None:
             await asyncio.sleep(random.uniform(*delay_before_click))
             if self._closed.is_set():
-                return False
-        await click_locator(target)
-        return True
+                return None
+
+        return target
 
     async def open_page(self, url: str) -> None:
         async def _action(page: Page) -> None:
@@ -212,52 +289,160 @@ class PatchrightSession:
     async def click(
         self,
         selector: str,
-        timeout_ms: int = 10_000,
-        delay_before_click: tuple[float, float] | None = None,
+        *,
+        index: int = 0,
+        container_selector: str | None = None,
+        container_index: int = 0,
+        timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS,
+        delay_before_click: tuple[float, float] | None = DEFAULT_CLICK_DELAY_SECONDS,
     ) -> None:
         async def _action(page: Page) -> None:
-            target = page.locator(selector).first
-            await self._wait_and_click(target, timeout_ms, delay_before_click)
+            target = await self._prepare_target(
+                page,
+                selector,
+                index=index,
+                container_selector=container_selector,
+                container_index=container_index,
+                timeout_ms=timeout_ms,
+                delay_before_click=delay_before_click,
+            )
+            if target is None:
+                return
+            try:
+                await click_locator(target)
+            except ElementBoundsError as error:
+                raise ElementNotFoundError(
+                    f"Елемент не знайдено: {selector}"
+                ) from error
 
         await self._with_page(_action, default=None)
 
     async def click_if_visible(
         self,
-        container_selector: str,
-        target_selector: str,
-        timeout_ms: int = 10_000,
-        delay_before_click: tuple[float, float] | None = None,
+        selector: str,
+        *,
+        index: int = 0,
+        container_selector: str | None = None,
+        container_index: int = 0,
+        timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS,
+        delay_before_click: tuple[float, float] | None = DEFAULT_CLICK_DELAY_SECONDS,
     ) -> bool:
-        async def _action(page: Page) -> bool:
-            target = page.locator(container_selector).locator(target_selector).first
-            try:
-                return await self._wait_and_click(
-                    target, timeout_ms, delay_before_click
-                )
-            except (PlaywrightTimeoutError, ElementBoundsError):
-                return False
-
-        return await self._with_page(_action, default=False)
+        if self._closed.is_set():
+            return False
+        try:
+            await self.click(
+                selector,
+                index=index,
+                container_selector=container_selector,
+                container_index=container_index,
+                timeout_ms=timeout_ms,
+                delay_before_click=delay_before_click,
+            )
+        except ElementNotFoundError:
+            return False
+        return not self._closed.is_set()
 
     async def type_text(
         self,
         selector: str,
         text: str,
-        timeout_ms: int = 10_000,
+        *,
+        index: int = 0,
+        container_selector: str | None = None,
+        container_index: int = 0,
+        timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS,
         delay_range_ms: tuple[float, float] = DEFAULT_TYPE_DELAY_MS,
+        delay_before_click: tuple[float, float] | None = DEFAULT_CLICK_DELAY_SECONDS,
         clear_first: bool = False,
     ) -> None:
         async def _action(page: Page) -> None:
-            target = page.locator(selector).first
-            await target.wait_for(state="visible", timeout=timeout_ms)
-            await type_into_locator(
-                target,
-                text,
-                delay_range_ms=delay_range_ms,
-                clear_first=clear_first,
+            target = await self._prepare_target(
+                page,
+                selector,
+                index=index,
+                container_selector=container_selector,
+                container_index=container_index,
+                timeout_ms=timeout_ms,
+                delay_before_click=delay_before_click,
             )
+            if target is None:
+                return
+            try:
+                await type_into_locator(
+                    target,
+                    text,
+                    delay_range_ms=delay_range_ms,
+                    clear_first=clear_first,
+                )
+            except ElementBoundsError as error:
+                raise ElementNotFoundError(
+                    f"Елемент не знайдено: {selector}"
+                ) from error
 
         await self._with_page(_action, default=None)
+
+    async def is_visible(
+        self,
+        selector: str,
+        *,
+        index: int = 0,
+        container_selector: str | None = None,
+        container_index: int = 0,
+        timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS,
+    ) -> bool:
+        async def _action(page: Page) -> bool:
+            target = self._resolve_locator(
+                page,
+                selector,
+                index=index,
+                container_selector=container_selector,
+                container_index=container_index,
+            )
+            try:
+                await target.wait_for(state="visible", timeout=timeout_ms)
+            except PlaywrightTimeoutError:
+                return False
+            return True
+
+        return await self._with_page(_action, default=False)
+
+    async def count(
+        self,
+        selector: str,
+        *,
+        container_selector: str | None = None,
+        container_index: int = 0,
+    ) -> int:
+        async def _action(page: Page) -> int:
+            root = self._resolve_root(page, container_selector, container_index)
+            return await root.locator(selector).count()
+
+        return await self._with_page(_action, default=0)
+
+    async def get_text(
+        self,
+        selector: str,
+        *,
+        index: int = 0,
+        container_selector: str | None = None,
+        container_index: int = 0,
+        timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS,
+    ) -> str | None:
+        async def _action(page: Page) -> str | None:
+            target = self._resolve_locator(
+                page,
+                selector,
+                index=index,
+                container_selector=container_selector,
+                container_index=container_index,
+            )
+            try:
+                await target.wait_for(state="visible", timeout=timeout_ms)
+                return await target.inner_text()
+            except PlaywrightTimeoutError:
+                return None
+
+        return await self._with_page(_action, default=None)
 
     async def wait_until_closed(self) -> None:
         await self._closed.wait()
@@ -286,43 +471,50 @@ class PatchrightBrowser:
 
         executable = _find_chrome_executable(self._chrome_path)
         port = next(self._ports)
-        args = [
-            str(executable),
-            f"--remote-debugging-port={port}",
-            f"--user-data-dir={resolved_dir}",
-        ]
-        if proxy is not None:
-            if proxy.has_auth and proxy.scheme in {"socks4", "socks5"}:
-                raise BrowserLaunchError(
-                    "Chrome не підтримує авторизацію для SOCKS-проксі. "
-                    "Використовуйте HTTP/HTTPS проксі з авторизацією або SOCKS без авторизації"
-                )
-            args.append(f"--proxy-server={proxy.server}")
 
-        process = await asyncio.create_subprocess_exec(
-            *args,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        try:
-            await asyncio.sleep(self._connect_delay_seconds)
-            if process.returncode is not None:
-                raise BrowserLaunchError("Chrome завершився до підключення через CDP")
-
-            async with async_playwright() as playwright:
-                try:
-                    browser = await playwright.chromium.connect_over_cdp(
-                        f"http://127.0.0.1:{port}"
+        async with _prepare_proxy(proxy) as effective_proxy:
+            args = [
+                str(executable),
+                f"--remote-debugging-port={port}",
+                f"--user-data-dir={resolved_dir}",
+            ]
+            if effective_proxy is not None:
+                args.append(f"--proxy-server={effective_proxy.server}")
+                if effective_proxy.scheme == "socks5":
+                    excludes = " , ".join(
+                        f"EXCLUDE {host}"
+                        for host in dict.fromkeys(
+                            ("127.0.0.1", "localhost", effective_proxy.host)
+                        )
                     )
-                except (PlaywrightError, OSError) as error:
-                    raise BrowserLaunchError(
-                        f"Не вдалося підключитися до Chrome через CDP (порт {port}): {error}"
-                    ) from error
+                    args.append(f"--host-resolver-rules=MAP * ~NOTFOUND , {excludes}")
 
-                try:
-                    yield PatchrightSession(browser, proxy=proxy)
-                finally:
-                    with suppress(PlaywrightError, OSError):
-                        await browser.close()
-        finally:
-            await _stop_process(process)
+            process = await asyncio.create_subprocess_exec(
+                *args,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.sleep(self._connect_delay_seconds)
+                if process.returncode is not None:
+                    raise BrowserLaunchError(
+                        "Chrome завершився до підключення через CDP"
+                    )
+
+                async with async_playwright() as playwright:
+                    try:
+                        browser = await playwright.chromium.connect_over_cdp(
+                            f"http://127.0.0.1:{port}"
+                        )
+                    except (PlaywrightError, OSError) as error:
+                        raise BrowserLaunchError(
+                            f"Не вдалося підключитися до Chrome через CDP (порт {port}): {error}"
+                        ) from error
+
+                    try:
+                        yield PatchrightSession(browser, proxy=effective_proxy)
+                    finally:
+                        with suppress(PlaywrightError, OSError):
+                            await browser.close()
+            finally:
+                await _stop_process(process)

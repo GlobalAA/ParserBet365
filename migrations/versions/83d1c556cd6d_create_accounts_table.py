@@ -1,8 +1,8 @@
-"""create accounts table
+"""create_accounts_table
 
-Revision ID: 7aceddbaf600
+Revision ID: 83d1c556cd6d
 Revises:
-Create Date: 2026-12-13 21:59:51.730289
+Create Date: 2026-12-15 15:18:56.138638
 
 """
 
@@ -12,7 +12,7 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "7aceddbaf600"
+revision: str = "83d1c556cd6d"
 down_revision: str | Sequence[str] | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
@@ -27,6 +27,10 @@ def upgrade() -> None:
         sa.Column("email", sa.String(length=320), nullable=False),
         sa.Column("encrypted_password", sa.Text(), nullable=False),
         sa.Column("profile_path", sa.String(length=512), nullable=False),
+        sa.Column("encrypted_proxy", sa.Text(), nullable=True),
+        sa.Column("encrypted_api_token", sa.Text(), nullable=True),
+        sa.Column("domain", sa.String(length=64), nullable=True),
+        sa.Column("systems", sa.JSON(), nullable=True),
         sa.Column(
             "created_at", sa.DateTime(), server_default=sa.text("now()"), nullable=False
         ),

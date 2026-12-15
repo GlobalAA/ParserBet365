@@ -13,6 +13,7 @@ class Settings(BaseSettings):
 
     database_url: SecretStr
     encryption_key: SecretStr = SecretStr("")
+    partner_api_url: str = "https://aibetting.live/partner"
     start_url: str = "https://www.bet365.com/#/IP/B1"
     chrome_path: Path | None = None
     cdp_port_start: int = 9000

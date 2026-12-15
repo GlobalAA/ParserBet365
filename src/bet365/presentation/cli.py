@@ -1,23 +1,37 @@
-import argparse
 import asyncio
-import sys
 from collections.abc import Callable, Coroutine
 from contextlib import suppress
-from getpass import getpass
 from pathlib import Path
+from typing import Annotated, NoReturn
 
+import typer
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from bet365.application.add_account import AddAccount
 from bet365.application.open_account_browser import OpenAccountBrowser
-from bet365.domain.account import AccountAlreadyExistsError, NoAccountsError
+from bet365.application.test_account_proxy import TestAccountProxy
+from bet365.domain.account import (
+    AccountAlreadyExistsError,
+    AccountNotFoundError,
+    AccountProxyNotConfiguredError,
+    NoAccountsError,
+)
+from bet365.domain.partner_api import PartnerApiError, PartnerSettings
 from bet365.domain.proxy import InvalidProxyError, ProxyConfig, parse_proxy
 from bet365.infrastructure.browser import BrowserLaunchError, PatchrightBrowser
 from bet365.infrastructure.cipher import CipherError, FernetCipher
 from bet365.infrastructure.config import Settings
 from bet365.infrastructure.db.repository import SqlAlchemyAccountRepository
 from bet365.infrastructure.db.session import session_factory
+from bet365.infrastructure.partner_api import AiohttpPartnerApiClient
+
+app = typer.Typer(add_completion=False)
+
+
+def _fail(message: str) -> NoReturn:
+    typer.echo(message, err=True)
+    raise typer.Exit(code=1)
 
 
 def _require_settings() -> Settings:
@@ -30,19 +44,19 @@ def _require_settings() -> Settings:
             if item.get("loc")
         )
         target = fields or "налаштування"
-        sys.exit(f"Помилка конфігурації у .env: перевірте {target}")
+        _fail(f"Помилка конфігурації у .env: перевірте {target}")
 
 
 def _require_cipher(settings: Settings) -> FernetCipher:
     try:
         return FernetCipher(settings.encryption_key.get_secret_value())
     except CipherError as error:
-        sys.exit(f"{error}. Перевірте BET365_ENCRYPTION_KEY у .env")
+        _fail(f"{error}. Перевірте BET365_ENCRYPTION_KEY у .env")
 
 
 def _run_db_action(
     settings: Settings,
-    action: Callable[[SqlAlchemyAccountRepository], Coroutine[object, object, None]],
+    action: Callable[[SqlAlchemyAccountRepository], Coroutine[object, object, object]],
 ) -> None:
     async def _runner() -> None:
         database_url = settings.database_url.get_secret_value()
@@ -53,12 +67,17 @@ def _run_db_action(
         asyncio.run(_runner())
     except SQLAlchemyError as error:
         detail = getattr(error, "orig", error)
-        sys.exit(f"Помилка бази даних: {detail}")
+        _fail(f"Помилка бази даних: {detail}")
     except OSError as error:
-        sys.exit(f"Системна помилка з'єднання або файлової системи: {error}")
+        _fail(f"Системна помилка з'єднання або файлової системи: {error}")
 
 
-def run_browser() -> None:
+def _run_browser_action(
+    action: Callable[
+        [SqlAlchemyAccountRepository, PatchrightBrowser, FernetCipher, Settings],
+        Coroutine[object, object, object],
+    ],
+) -> None:
     settings = _require_settings()
     cipher = _require_cipher(settings)
     browser = PatchrightBrowser(
@@ -69,32 +88,101 @@ def run_browser() -> None:
     try:
         _run_db_action(
             settings,
-            lambda repository: OpenAccountBrowser(repository, browser, cipher).execute(
+            lambda repository: action(repository, browser, cipher, settings),
+        )
+    except CipherError as error:
+        _fail(f"Помилка розшифрування даних акаунта: {error}")
+    except InvalidProxyError as error:
+        _fail(f"Помилка конфігурації проксі акаунта: {error}")
+    except BrowserLaunchError as error:
+        _fail(f"Помилка запуску браузера: {error}")
+
+
+def _prompt_partner_token(settings: Settings) -> tuple[str, PartnerSettings]:
+    client = AiohttpPartnerApiClient(base_url=settings.partner_api_url)
+    while True:
+        api_token = typer.prompt("API токен", hide_input=True).strip()
+        if not api_token:
+            typer.echo("API токен не може бути порожнім", err=True)
+            continue
+
+        try:
+            partner_settings = asyncio.run(client.get_settings(api_token))
+        except PartnerApiError as error:
+            code_suffix = f" ({error.code})" if error.code else ""
+            typer.echo(
+                f"Помилка отримання налаштувань API{code_suffix}: {error.message}",
+                err=True,
+            )
+            continue
+
+        if not partner_settings.websocket_enabled:
+            typer.echo(
+                "У цього токена немає доступу до WebSocket. Введіть інший токен із підтримкою WebSocket",
+                err=True,
+            )
+            continue
+
+        return api_token, partner_settings
+
+
+def _run_browser() -> None:
+    try:
+        _run_browser_action(
+            lambda repository, browser, cipher, settings: OpenAccountBrowser(
+                repository, browser, cipher
+            ).execute(
                 start_url=settings.start_url,
-            ),
+                on_account_data=lambda data: typer.echo(
+                    f"Залогінений акаунт: {data.email} | Баланс: {data.balance}"
+                ),
+                on_login_failed=lambda email: typer.echo(
+                    f"Не вдалося виконати логін для акаунта: {email}",
+                    err=True,
+                ),
+            )
         )
     except NoAccountsError:
-        sys.exit(
+        _fail(
             "У базі немає акаунтів. Додайте: uv run bet365 add-account <email> <profile_path> [--proxy <proxy>]"
         )
-    except (CipherError, InvalidProxyError) as error:
-        sys.exit(f"Помилка конфігурації проксі акаунта: {error}")
-    except BrowserLaunchError as error:
-        sys.exit(f"Помилка запуску браузера: {error}")
 
 
-def add_account(
-    email: str,
-    profile_path: str,
-    proxy: str | None = None,
+@app.command("test-proxy", help="перевірити проксі акаунта на 2ip.io")
+def test_proxy(
+    account_id: Annotated[int, typer.Argument(min=1, help="ID акаунта в базі даних")],
 ) -> None:
-    email = email.strip().lower()
-    if "@" not in email:
-        sys.exit("Некоректний email")
+    try:
+        _run_browser_action(
+            lambda repository, browser, cipher, _: TestAccountProxy(
+                repository, browser, cipher
+            ).execute(account_id)
+        )
+    except AccountNotFoundError:
+        _fail(f"Акаунт з ID {account_id} не знайдено в базі")
+    except AccountProxyNotConfiguredError as error:
+        _fail(f"Для акаунта #{account_id} ({error}) проксі не налаштовано")
 
-    profile_dir = Path(profile_path).expanduser().resolve()
+
+@app.command("add-account", help="додати акаунт у базу")
+def add_account(
+    email: Annotated[str, typer.Argument(help="email акаунта")],
+    profile_path: Annotated[Path, typer.Argument(help="шлях до папки профілю Chrome")],
+    proxy: Annotated[
+        str | None,
+        typer.Option(
+            "--proxy",
+            help="проксі у форматі [scheme://][user:pass@]host:port або [scheme://]host:port:user:pass",
+        ),
+    ] = None,
+) -> None:
+    email = email.strip()
+    if "@" not in email:
+        _fail("Некоректний email")
+
+    profile_dir = profile_path.expanduser().resolve()
     if not profile_dir.is_dir():
-        sys.exit(f"Папку профілю не знайдено: {profile_dir}")
+        _fail(f"Папку профілю не знайдено: {profile_dir}")
     resolved_profile = str(profile_dir)
 
     parsed_proxy: ProxyConfig | None = None
@@ -102,24 +190,34 @@ def add_account(
         try:
             parsed_proxy = parse_proxy(proxy)
         except InvalidProxyError as error:
-            sys.exit(str(error))
+            _fail(str(error))
 
     settings = _require_settings()
     cipher = _require_cipher(settings)
 
-    password = getpass("Пароль: ")
+    password = typer.prompt("Пароль", hide_input=True)
     if not password:
-        sys.exit("Пароль не може бути порожнім")
+        _fail("Пароль не може бути порожнім")
+
+    api_token, partner_settings = _prompt_partner_token(settings)
+    system_ids = tuple(system.id for system in partner_settings.systems)
 
     proxy_label = parsed_proxy.masked_url() if parsed_proxy else "(не вказано)"
-    print(
+    systems_label = (
+        ", ".join(f"{system.id} ({system.name})" for system in partner_settings.systems)
+        or "(немає)"
+    )
+    typer.echo(
         f"\nEmail:   {email}\n"
         f"Профіль: {resolved_profile}\n"
         f"Проксі:  {proxy_label}\n"
+        f"Домен:   {partner_settings.domain}\n"
+        f"Системи: {systems_label}\n"
+        "Токен:   ********\n"
         "Пароль:  ********\n"
     )
-    if input("Додати акаунт? [y/N] ").strip().lower() != "y":
-        print("Скасовано")
+    if not typer.confirm("Додати акаунт?", default=False):
+        typer.echo("Скасовано")
         return
 
     try:
@@ -129,32 +227,23 @@ def add_account(
                 email,
                 password,
                 resolved_profile,
-                proxy=proxy,
+                api_token=api_token,
+                domain=partner_settings.domain,
+                proxy=parsed_proxy,
+                systems=system_ids,
             ),
         )
     except AccountAlreadyExistsError:
-        sys.exit(f"Акаунт {email} уже є в базі")
-    print("Акаунт додано")
+        _fail(f"Акаунт {email} уже є в базі")
+    typer.echo("Акаунт додано")
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="bet365")
-    commands = parser.add_subparsers(dest="command")
-    add = commands.add_parser("add-account", help="додати акаунт у базу")
-    add.add_argument("email")
-    add.add_argument("profile_path", help="шлях до папки профілю Chrome")
-    add.add_argument(
-        "--proxy",
-        default=None,
-        help="проксі у форматі [scheme://][user:pass@]host:port (необов'язково)",
-    )
-    return parser.parse_args()
+@app.callback(invoke_without_command=True)
+def _default(ctx: typer.Context) -> None:
+    if ctx.invoked_subcommand is None:
+        _run_browser()
 
 
 def main() -> None:
-    args = parse_args()
     with suppress(KeyboardInterrupt):
-        if args.command == "add-account":
-            add_account(args.email, args.profile_path, args.proxy)
-        else:
-            run_browser()
+        app()
