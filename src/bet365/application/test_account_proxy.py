@@ -1,5 +1,7 @@
 from pathlib import Path
 
+from loguru import logger
+
 from bet365.application.ports import BrowserLauncher, SecretCipher
 from bet365.domain.account import (
     AccountNotFoundError,
@@ -31,6 +33,12 @@ class TestAccountProxy:
 
         profile_dir = Path(account.profile_path)
         proxy = parse_proxy(self._cipher.decrypt(account.encrypted_proxy))
+        logger.info(
+            "Перевірка проксі {} для акаунта {} на {}",
+            proxy.masked_url(),
+            account.email,
+            PROXY_CHECK_URL,
+        )
 
         async with self._browser.launch(profile_dir, proxy=proxy) as session:
             await session.open_page(PROXY_CHECK_URL)

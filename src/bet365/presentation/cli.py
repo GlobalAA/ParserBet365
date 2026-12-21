@@ -5,38 +5,48 @@ from pathlib import Path
 from typing import Annotated, NoReturn
 
 import typer
+from loguru import logger
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from bet365.application.add_account import AddAccount
 from bet365.application.open_account_browser import OpenAccountBrowser
+from bet365.application.ports import BrowserOperationError
+from bet365.application.simulate_bet import SimulateBet
 from bet365.application.test_account_proxy import TestAccountProxy
 from bet365.domain.account import (
     AccountAlreadyExistsError,
+    AccountApiTokenNotConfiguredError,
     AccountNotFoundError,
     AccountProxyNotConfiguredError,
     NoAccountsError,
 )
+from bet365.domain.bet_signal import BetSignalStorageError
 from bet365.domain.partner_api import PartnerApiError, PartnerSettings
 from bet365.domain.proxy import InvalidProxyError, ProxyConfig, parse_proxy
 from bet365.infrastructure.browser import BrowserLaunchError, PatchrightBrowser
 from bet365.infrastructure.cipher import CipherError, FernetCipher
 from bet365.infrastructure.config import Settings
+from bet365.infrastructure.db.bet_signal_repository import (
+    SqlAlchemyBetSignalRepository,
+)
 from bet365.infrastructure.db.repository import SqlAlchemyAccountRepository
-from bet365.infrastructure.db.session import session_factory
+from bet365.infrastructure.db.session import SessionFactory, session_factory
+from bet365.infrastructure.logging import configure_logging
 from bet365.infrastructure.partner_api import AiohttpPartnerApiClient
+from bet365.infrastructure.partner_ws import AiohttpPartnerSignalStream
 
 app = typer.Typer(add_completion=False)
 
 
 def _fail(message: str) -> NoReturn:
-    typer.echo(message, err=True)
+    logger.error("{}", message)
     raise typer.Exit(code=1)
 
 
 def _require_settings() -> Settings:
     try:
-        return Settings()  # pyright: ignore[reportCallIssue]
+        settings = Settings()  # pyright: ignore[reportCallIssue]
     except ValidationError as error:
         fields = ", ".join(
             f"BET365_{str(item['loc'][0]).upper()}"
@@ -45,6 +55,8 @@ def _require_settings() -> Settings:
         )
         target = fields or "налаштування"
         _fail(f"Помилка конфігурації у .env: перевірте {target}")
+    configure_logging(settings.log_level)
+    return settings
 
 
 def _require_cipher(settings: Settings) -> FernetCipher:
@@ -56,16 +68,16 @@ def _require_cipher(settings: Settings) -> FernetCipher:
 
 def _run_db_action(
     settings: Settings,
-    action: Callable[[SqlAlchemyAccountRepository], Coroutine[object, object, object]],
+    action: Callable[[SessionFactory], Coroutine[object, object, object]],
 ) -> None:
     async def _runner() -> None:
         database_url = settings.database_url.get_secret_value()
         async with session_factory(database_url) as factory:
-            await action(SqlAlchemyAccountRepository(factory))
+            await action(factory)
 
     try:
         asyncio.run(_runner())
-    except SQLAlchemyError as error:
+    except (SQLAlchemyError, BetSignalStorageError) as error:
         detail = getattr(error, "orig", error)
         _fail(f"Помилка бази даних: {detail}")
     except OSError as error:
@@ -74,7 +86,12 @@ def _run_db_action(
 
 def _run_browser_action(
     action: Callable[
-        [SqlAlchemyAccountRepository, PatchrightBrowser, FernetCipher, Settings],
+        [
+            SessionFactory,
+            PatchrightBrowser,
+            FernetCipher,
+            Settings,
+        ],
         Coroutine[object, object, object],
     ],
 ) -> None:
@@ -88,7 +105,7 @@ def _run_browser_action(
     try:
         _run_db_action(
             settings,
-            lambda repository: action(repository, browser, cipher, settings),
+            lambda factory: action(factory, browser, cipher, settings),
         )
     except CipherError as error:
         _fail(f"Помилка розшифрування даних акаунта: {error}")
@@ -96,6 +113,8 @@ def _run_browser_action(
         _fail(f"Помилка конфігурації проксі акаунта: {error}")
     except BrowserLaunchError as error:
         _fail(f"Помилка запуску браузера: {error}")
+    except BrowserOperationError as error:
+        _fail(f"Помилка роботи з браузером: {error}")
 
 
 def _prompt_partner_token(settings: Settings) -> tuple[str, PartnerSettings]:
@@ -103,23 +122,23 @@ def _prompt_partner_token(settings: Settings) -> tuple[str, PartnerSettings]:
     while True:
         api_token = typer.prompt("API токен", hide_input=True).strip()
         if not api_token:
-            typer.echo("API токен не може бути порожнім", err=True)
+            logger.warning("API токен не може бути порожнім")
             continue
 
         try:
             partner_settings = asyncio.run(client.get_settings(api_token))
         except PartnerApiError as error:
             code_suffix = f" ({error.code})" if error.code else ""
-            typer.echo(
-                f"Помилка отримання налаштувань API{code_suffix}: {error.message}",
-                err=True,
+            logger.error(
+                "Помилка отримання налаштувань API{}: {}",
+                code_suffix,
+                error.message,
             )
             continue
 
         if not partner_settings.websocket_enabled:
-            typer.echo(
-                "У цього токена немає доступу до WebSocket. Введіть інший токен із підтримкою WebSocket",
-                err=True,
+            logger.warning(
+                "У цього токена немає доступу до WebSocket. Введіть інший токен із підтримкою WebSocket"
             )
             continue
 
@@ -129,17 +148,46 @@ def _prompt_partner_token(settings: Settings) -> tuple[str, PartnerSettings]:
 def _run_browser() -> None:
     try:
         _run_browser_action(
-            lambda repository, browser, cipher, settings: OpenAccountBrowser(
-                repository, browser, cipher
+            lambda factory, browser, cipher, settings: OpenAccountBrowser(
+                SqlAlchemyAccountRepository(factory),
+                SqlAlchemyBetSignalRepository(factory),
+                browser,
+                cipher,
+                AiohttpPartnerSignalStream(base_url=settings.partner_ws_url),
             ).execute(
                 start_url=settings.start_url,
-                on_account_data=lambda data: typer.echo(
-                    f"Залогінений акаунт: {data.email} | Баланс: {data.balance}"
-                ),
-                on_login_failed=lambda email: typer.echo(
-                    f"Не вдалося виконати логін для акаунта: {email}",
-                    err=True,
-                ),
+                stake_amount=settings.stake_amount,
+            )
+        )
+    except NoAccountsError:
+        _fail(
+            "У базі немає акаунтів. Додайте: uv run bet365 add-account <email> <profile_path> [--proxy <proxy>]"
+        )
+    except AccountApiTokenNotConfiguredError as error:
+        _fail(f"Для акаунта {error} не налаштовано API токен")
+
+
+@app.command(
+    "test-bet", help="симулювати відкриття матчу та введення ставки без WebSocket"
+)
+def test_bet(
+    url: Annotated[str, typer.Argument(help="посилання на матч Bet365")],
+    bet_name: Annotated[
+        str,
+        typer.Argument(help="назва вибору (команди) для пошуку у маркеті 1777"),
+    ],
+) -> None:
+    try:
+        _run_browser_action(
+            lambda factory, browser, cipher, settings: SimulateBet(
+                SqlAlchemyAccountRepository(factory),
+                browser,
+                cipher,
+            ).execute(
+                start_url=settings.start_url,
+                bet_url=url,
+                bet_name=bet_name,
+                stake_amount=settings.stake_amount,
             )
         )
     except NoAccountsError:
@@ -154,8 +202,8 @@ def test_proxy(
 ) -> None:
     try:
         _run_browser_action(
-            lambda repository, browser, cipher, _: TestAccountProxy(
-                repository, browser, cipher
+            lambda factory, browser, cipher, _: TestAccountProxy(
+                SqlAlchemyAccountRepository(factory), browser, cipher
             ).execute(account_id)
         )
     except AccountNotFoundError:
@@ -217,13 +265,15 @@ def add_account(
         "Пароль:  ********\n"
     )
     if not typer.confirm("Додати акаунт?", default=False):
-        typer.echo("Скасовано")
+        logger.info("Додавання акаунта скасовано")
         return
 
     try:
         _run_db_action(
             settings,
-            lambda repository: AddAccount(repository, cipher).execute(
+            lambda factory: AddAccount(
+                SqlAlchemyAccountRepository(factory), cipher
+            ).execute(
                 email,
                 password,
                 resolved_profile,
@@ -235,7 +285,7 @@ def add_account(
         )
     except AccountAlreadyExistsError:
         _fail(f"Акаунт {email} уже є в базі")
-    typer.echo("Акаунт додано")
+    logger.info("Акаунт {} додано", email)
 
 
 @app.callback(invoke_without_command=True)
@@ -245,5 +295,6 @@ def _default(ctx: typer.Context) -> None:
 
 
 def main() -> None:
+    configure_logging()
     with suppress(KeyboardInterrupt):
         app()

@@ -29,7 +29,7 @@
 - HTTP: `https://aibetting.live/partner`
   - `GET /api/v1/settings` - повертає конфігурацію ключа (`is_active`, `domain`, `websocket_enabled`, `max_requests_per_second`, `count`, `systems`) і доступні робочі системи (відсортовані за `id`). Не збільшує лічильник запитів ключа
   - `GET /api/v1/bets` - свіжі сигнали за останні 300 секунд, від новіших до старіших, по 50 на сторінку (`per_page` завжди `50`, `page` починається з `0`). Опціональні query-параметри: `page`, `systems` (`systems=1,2` або `systems=1&systems=2`), `league`, `match`, `home`, `away` (підрядок, до 255 символів), `odds_min`, `odds_max` (невід'ємні, `odds_max >= odds_min`)
-- WebSocket: `wss://aibetting.live/partner`
+- WebSocket: `wss://aibetting.live`
   - `/ws/v1/bets` - односторонній лайв-стрім сигналів (клієнт нічого не надсилає). Підтримує лише query-параметр `systems`; інші фільтри з `/bets` недоступні. Сервер надсилає ping кожні 30 секунд - клієнт має відповідати на ping (heartbeat)
 
 ### Автентифікація, ключ та rate limit

@@ -1,3 +1,4 @@
+import asyncio
 import random
 import re
 
@@ -44,6 +45,7 @@ async def type_into_locator(
     *,
     delay_range_ms: tuple[float, float] = DEFAULT_TYPE_DELAY_MS,
     clear_first: bool = False,
+    press_enter: bool = False,
 ) -> None:
     await click_locator(locator)
 
@@ -55,3 +57,7 @@ async def type_into_locator(
     for word in _WORD_CHUNK_PATTERN.findall(text):
         delay_ms = random.uniform(*delay_range_ms)
         await keyboard.type(word, delay=delay_ms)
+
+    if press_enter:
+        await asyncio.sleep(random.uniform(*delay_range_ms) / 1000.0)
+        await keyboard.press("Enter", delay=random.uniform(*delay_range_ms))

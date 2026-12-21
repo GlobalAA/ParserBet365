@@ -12,6 +12,7 @@ class Account:
     encrypted_api_token: str | None = None
     domain: str | None = None
     systems: tuple[int, ...] = ()
+    id: int | None = None
 
 
 def apply_bet365_domain(url: str, domain: str | None) -> str:
@@ -57,6 +58,10 @@ class AccountNotFoundError(Exception):
 
 
 class AccountProxyNotConfiguredError(Exception):
+    pass
+
+
+class AccountApiTokenNotConfiguredError(Exception):
     pass
 
 

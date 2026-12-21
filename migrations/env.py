@@ -1,5 +1,4 @@
 import asyncio
-from logging.config import fileConfig
 
 from alembic import context
 from sqlalchemy import pool
@@ -8,14 +7,12 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from bet365.infrastructure.config import Settings
 from bet365.infrastructure.db.base import Base
-from bet365.infrastructure.db.models import AccountModel
+from bet365.infrastructure.db.models import AccountModel, BetSignalModel
+from bet365.infrastructure.logging import configure_logging
 
-__all__ = ["AccountModel"]
+__all__ = ["AccountModel", "BetSignalModel"]
 
-config = context.config
-
-if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+configure_logging()
 
 target_metadata = Base.metadata
 

@@ -11,7 +11,7 @@ Football signals for partners. Three entry points share one API key:
 Base URLs:
 
 - HTTP: `https://aibetting.live/partner`
-- WebSocket: `wss://aibetting.live/partner`
+- WebSocket: `wss://aibetting.live`
 
 ## Authentication
 
@@ -165,7 +165,7 @@ One signal. The same shape in `/bets` items and in WebSocket `data`.
 Live stream. The server only sends, the client sends nothing. The connection needs `websocket_enabled` on the key.
 
 ```bash
-curl --no-buffer "wss://aibetting.live/partner/ws/v1/bets?systems=1,2" \
+curl --no-buffer "wss://aibetting.live/ws/v1/bets?systems=1,2" \
   -H "X-Betting-WS-Key: YOUR_API_KEY"
 ```
 
@@ -177,7 +177,7 @@ import aiohttp
 async def main():
     async with aiohttp.ClientSession() as session:
         async with session.ws_connect(
-            "wss://aibetting.live/partner/ws/v1/bets",
+            "wss://aibetting.live/ws/v1/bets",
             headers={"X-Betting-WS-Key": "YOUR_API_KEY"},
             heartbeat=30,
         ) as ws:

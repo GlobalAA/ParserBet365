@@ -1,7 +1,9 @@
 import asyncio
 import itertools
+import json
 import os
 import random
+import re
 import shutil
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
@@ -9,6 +11,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
 from patchright.async_api import (
     Browser,
     BrowserContext,
@@ -23,6 +26,7 @@ from bet365.application.ports import (
     DEFAULT_ACTION_TIMEOUT_MS,
     DEFAULT_CLICK_DELAY_SECONDS,
     DEFAULT_TYPE_DELAY_MS,
+    BrowserOperationError,
     ElementNotFoundError,
 )
 from bet365.domain.proxy import ProxyConfig
@@ -36,6 +40,55 @@ from bet365.infrastructure.socks5_bridge import Socks5BridgeError, socks5_bridge
 
 class BrowserLaunchError(Exception):
     pass
+
+
+_PROFILE_DISABLED_PREFS: dict[str, bool] = {
+    "password_manager_enabled": False,
+    "password_manager_leak_detection": False,
+}
+
+
+def _ensure_chrome_preferences(user_data_dir: Path) -> None:
+    prefs_path = user_data_dir / "Default" / "Preferences"
+    try:
+        prefs_path.parent.mkdir(parents=True, exist_ok=True)
+        if prefs_path.exists():
+            raw = prefs_path.read_text(encoding="utf-8")
+            parsed: object = json.loads(raw) if raw.strip() else {}
+            if not isinstance(parsed, dict):
+                raise BrowserLaunchError(
+                    f"Некоректний формат файлу налаштувань Chrome: {prefs_path}"
+                )
+            prefs: dict[str, Any] = parsed
+            changed = False
+        else:
+            prefs = {}
+            changed = True
+
+        if prefs.get("credentials_enable_service") is not False:
+            prefs["credentials_enable_service"] = False
+            changed = True
+
+        profile = prefs.get("profile")
+        if not isinstance(profile, dict):
+            profile = {}
+            prefs["profile"] = profile
+            changed = True
+
+        for key, expected in _PROFILE_DISABLED_PREFS.items():
+            if profile.get(key) is not expected:
+                profile[key] = expected
+                changed = True
+
+        if changed:
+            prefs_path.write_text(
+                json.dumps(prefs, ensure_ascii=False),
+                encoding="utf-8",
+            )
+    except (OSError, ValueError) as error:
+        raise BrowserLaunchError(
+            f"Не вдалося оновити налаштування Chrome ({prefs_path}): {error}"
+        ) from error
 
 
 def _find_chrome_executable(configured_path: Path | None) -> Path:
@@ -133,10 +186,18 @@ class PatchrightSession:
     def is_closed(self) -> bool:
         return self._closed.is_set()
 
+    def _on_task_done(self, task: asyncio.Task[None]) -> None:
+        self._background_tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None and not self._closed.is_set():
+            logger.debug("Фонова CDP-операція завершилася з помилкою: {}", error)
+
     def _spawn(self, coro: Coroutine[object, object, None]) -> None:
         task = asyncio.create_task(coro)
         self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        task.add_done_callback(self._on_task_done)
 
     async def _ensure_proxy_auth(self, page: Page) -> None:
         if self._proxy is None or not self._proxy.has_auth or page in self._auth_pages:
@@ -221,10 +282,10 @@ class PatchrightSession:
         try:
             page = await self._active_page()
             return await operation(page)
-        except PlaywrightError:
+        except PlaywrightError as error:
             if self._closed.is_set():
                 return default
-            raise
+            raise BrowserOperationError(str(error)) from error
 
     def _resolve_root(
         self,
@@ -246,9 +307,24 @@ class PatchrightSession:
         index: int = 0,
         container_selector: str | None = None,
         container_index: int = 0,
+        has_child_selector: str | None = None,
+        has_child_exact_text: str | None = None,
     ) -> Locator:
         root = self._resolve_root(page, container_selector, container_index)
-        return root.locator(selector).nth(index)
+        locator = root.locator(selector)
+        exact_pattern = (
+            re.compile(rf"^\s*{re.escape(has_child_exact_text)}\s*$")
+            if has_child_exact_text is not None
+            else None
+        )
+        if has_child_selector is not None:
+            child = page.locator(has_child_selector)
+            if exact_pattern is not None:
+                child = child.filter(has_text=exact_pattern)
+            locator = locator.filter(has=child)
+        elif exact_pattern is not None:
+            locator = locator.filter(has_text=exact_pattern)
+        return locator.nth(index)
 
     async def _prepare_target(
         self,
@@ -260,6 +336,8 @@ class PatchrightSession:
         container_index: int,
         timeout_ms: int,
         delay_before_click: tuple[float, float] | None,
+        has_child_selector: str | None = None,
+        has_child_exact_text: str | None = None,
     ) -> Locator | None:
         target = self._resolve_locator(
             page,
@@ -267,6 +345,8 @@ class PatchrightSession:
             index=index,
             container_selector=container_selector,
             container_index=container_index,
+            has_child_selector=has_child_selector,
+            has_child_exact_text=has_child_exact_text,
         )
         try:
             await target.wait_for(state="visible", timeout=timeout_ms)
@@ -293,6 +373,8 @@ class PatchrightSession:
         index: int = 0,
         container_selector: str | None = None,
         container_index: int = 0,
+        has_child_selector: str | None = None,
+        has_child_exact_text: str | None = None,
         timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS,
         delay_before_click: tuple[float, float] | None = DEFAULT_CLICK_DELAY_SECONDS,
     ) -> None:
@@ -303,6 +385,8 @@ class PatchrightSession:
                 index=index,
                 container_selector=container_selector,
                 container_index=container_index,
+                has_child_selector=has_child_selector,
+                has_child_exact_text=has_child_exact_text,
                 timeout_ms=timeout_ms,
                 delay_before_click=delay_before_click,
             )
@@ -324,6 +408,8 @@ class PatchrightSession:
         index: int = 0,
         container_selector: str | None = None,
         container_index: int = 0,
+        has_child_selector: str | None = None,
+        has_child_exact_text: str | None = None,
         timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS,
         delay_before_click: tuple[float, float] | None = DEFAULT_CLICK_DELAY_SECONDS,
     ) -> bool:
@@ -335,6 +421,8 @@ class PatchrightSession:
                 index=index,
                 container_selector=container_selector,
                 container_index=container_index,
+                has_child_selector=has_child_selector,
+                has_child_exact_text=has_child_exact_text,
                 timeout_ms=timeout_ms,
                 delay_before_click=delay_before_click,
             )
@@ -354,6 +442,7 @@ class PatchrightSession:
         delay_range_ms: tuple[float, float] = DEFAULT_TYPE_DELAY_MS,
         delay_before_click: tuple[float, float] | None = DEFAULT_CLICK_DELAY_SECONDS,
         clear_first: bool = False,
+        press_enter: bool = False,
     ) -> None:
         async def _action(page: Page) -> None:
             target = await self._prepare_target(
@@ -373,6 +462,7 @@ class PatchrightSession:
                     text,
                     delay_range_ms=delay_range_ms,
                     clear_first=clear_first,
+                    press_enter=press_enter,
                 )
             except ElementBoundsError as error:
                 raise ElementNotFoundError(
@@ -444,6 +534,50 @@ class PatchrightSession:
 
         return await self._with_page(_action, default=None)
 
+    async def has_pseudo_element(
+        self,
+        selector: str,
+        pseudo_element: str = "::after",
+        *,
+        index: int = 0,
+        container_selector: str | None = None,
+        container_index: int = 0,
+        has_child_selector: str | None = None,
+        has_child_exact_text: str | None = None,
+        timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS,
+    ) -> bool | None:
+        async def _action(page: Page) -> bool | None:
+            target = self._resolve_locator(
+                page,
+                selector,
+                index=index,
+                container_selector=container_selector,
+                container_index=container_index,
+                has_child_selector=has_child_selector,
+                has_child_exact_text=has_child_exact_text,
+            )
+            try:
+                await target.wait_for(state="visible", timeout=timeout_ms)
+            except PlaywrightTimeoutError:
+                return None
+            # Псевдоелементи не існують у DOM-дереві, тому їх наявність перевіряється через getComputedStyle
+            return bool(
+                await target.evaluate(
+                    """(el, pseudo) => {
+                        const style = window.getComputedStyle(el, pseudo);
+                        return (
+                            style.content !== 'none' &&
+                            style.content !== 'normal' &&
+                            style.display !== 'none' &&
+                            style.visibility !== 'hidden'
+                        );
+                    }""",
+                    pseudo_element,
+                )
+            )
+
+        return await self._with_page(_action, default=None)
+
     async def wait_until_closed(self) -> None:
         await self._closed.wait()
 
@@ -469,6 +603,7 @@ class PatchrightBrowser:
         if not resolved_dir.is_dir():
             raise BrowserLaunchError(f"Папку профілю не знайдено: {resolved_dir}")
 
+        _ensure_chrome_preferences(resolved_dir)
         executable = _find_chrome_executable(self._chrome_path)
         port = next(self._ports)
 
@@ -477,6 +612,7 @@ class PatchrightBrowser:
                 str(executable),
                 f"--remote-debugging-port={port}",
                 f"--user-data-dir={resolved_dir}",
+                "--disable-features=PasswordLeakDetection",
             ]
             if effective_proxy is not None:
                 args.append(f"--proxy-server={effective_proxy.server}")
@@ -489,6 +625,11 @@ class PatchrightBrowser:
                     )
                     args.append(f"--host-resolver-rules=MAP * ~NOTFOUND , {excludes}")
 
+            logger.debug(
+                "Запуск Chrome на CDP-порту {} (профіль: {})",
+                port,
+                resolved_dir,
+            )
             process = await asyncio.create_subprocess_exec(
                 *args,
                 stdout=asyncio.subprocess.DEVNULL,
@@ -511,6 +652,7 @@ class PatchrightBrowser:
                             f"Не вдалося підключитися до Chrome через CDP (порт {port}): {error}"
                         ) from error
 
+                    logger.debug("Підключено до Chrome через CDP (порт {})", port)
                     try:
                         yield PatchrightSession(browser, proxy=effective_proxy)
                     finally:
@@ -518,3 +660,4 @@ class PatchrightBrowser:
                             await browser.close()
             finally:
                 await _stop_process(process)
+                logger.debug("Процес Chrome зупинено (порт {})", port)

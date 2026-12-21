@@ -1,7 +1,9 @@
+from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Protocol
 
+from bet365.domain.bet_signal import PartnerStreamEvent
 from bet365.domain.partner_api import PartnerSettings
 from bet365.domain.proxy import ProxyConfig
 
@@ -10,7 +12,11 @@ DEFAULT_CLICK_DELAY_SECONDS: tuple[float, float] = (1.5, 2.0)
 DEFAULT_TYPE_DELAY_MS: tuple[float, float] = (90.0, 150.0)
 
 
-class ElementNotFoundError(Exception):
+class BrowserOperationError(Exception):
+    pass
+
+
+class ElementNotFoundError(BrowserOperationError):
     pass
 
 
@@ -27,6 +33,8 @@ class BrowserSession(Protocol):
         index: int = 0,
         container_selector: str | None = None,
         container_index: int = 0,
+        has_child_selector: str | None = None,
+        has_child_exact_text: str | None = None,
         timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS,
         delay_before_click: tuple[float, float] | None = DEFAULT_CLICK_DELAY_SECONDS,
     ) -> None: ...
@@ -38,6 +46,8 @@ class BrowserSession(Protocol):
         index: int = 0,
         container_selector: str | None = None,
         container_index: int = 0,
+        has_child_selector: str | None = None,
+        has_child_exact_text: str | None = None,
         timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS,
         delay_before_click: tuple[float, float] | None = DEFAULT_CLICK_DELAY_SECONDS,
     ) -> bool: ...
@@ -54,6 +64,7 @@ class BrowserSession(Protocol):
         delay_range_ms: tuple[float, float] = DEFAULT_TYPE_DELAY_MS,
         delay_before_click: tuple[float, float] | None = DEFAULT_CLICK_DELAY_SECONDS,
         clear_first: bool = False,
+        press_enter: bool = False,
     ) -> None: ...
 
     async def is_visible(
@@ -84,6 +95,19 @@ class BrowserSession(Protocol):
         timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS,
     ) -> str | None: ...
 
+    async def has_pseudo_element(
+        self,
+        selector: str,
+        pseudo_element: str = "::after",
+        *,
+        index: int = 0,
+        container_selector: str | None = None,
+        container_index: int = 0,
+        has_child_selector: str | None = None,
+        has_child_exact_text: str | None = None,
+        timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS,
+    ) -> bool | None: ...
+
     async def wait_until_closed(self) -> None: ...
 
 
@@ -103,3 +127,11 @@ class SecretCipher(Protocol):
 
 class PartnerApiClient(Protocol):
     async def get_settings(self, api_token: str) -> PartnerSettings: ...
+
+
+class PartnerSignalStream(Protocol):
+    def stream_bets(
+        self,
+        api_token: str,
+        systems: tuple[int, ...] = (),
+    ) -> AsyncIterator[PartnerStreamEvent]: ...

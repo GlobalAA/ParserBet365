@@ -1,4 +1,5 @@
 import aiohttp
+from loguru import logger
 
 from bet365.domain.partner_api import PartnerApiError, PartnerSettings, PartnerSystem
 
@@ -19,6 +20,7 @@ class AiohttpPartnerApiClient:
     async def get_settings(self, api_token: str) -> PartnerSettings:
         url = f"{self._base_url}/api/v1/settings"
         headers = {"X-Betting-Key": api_token}
+        logger.debug("Запит налаштувань API партнера: {}", url)
 
         try:
             async with (

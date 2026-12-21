@@ -13,6 +13,7 @@ class SqlAlchemyAccountRepository:
     @staticmethod
     def _to_domain(row: AccountModel) -> Account:
         return Account(
+            id=row.id,
             email=row.email,
             encrypted_password=row.encrypted_password,
             profile_path=row.profile_path,

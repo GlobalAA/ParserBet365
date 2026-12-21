@@ -2,6 +2,8 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 
+from loguru import logger
+
 from bet365.domain.proxy import ProxyConfig
 
 SOCKS_VERSION = 0x05
@@ -188,7 +190,13 @@ async def socks5_bridge(upstream: ProxyConfig) -> AsyncGenerator[ProxyConfig]:
                 TimeoutError,
                 asyncio.IncompleteReadError,
                 Socks5BridgeError,
-            ):
+            ) as error:
+                logger.debug(
+                    "Помилка з'єднання з апстрім SOCKS5-проксі {}:{}: {}",
+                    upstream.host,
+                    upstream.port,
+                    error,
+                )
                 with suppress(OSError):
                     client_writer.write(SOCKS5_GENERAL_FAILURE)
                     await client_writer.drain()
@@ -203,11 +211,18 @@ async def socks5_bridge(upstream: ProxyConfig) -> AsyncGenerator[ProxyConfig]:
                 active_tasks.discard(current_task)
 
     server = await asyncio.start_server(_handle_client, host="127.0.0.1", port=0)
+    local_port: int | None = None
     try:
         sockets = server.sockets
         if not sockets:
             raise Socks5BridgeError("Не вдалося отримати порт локального SOCKS5-мосту")
         local_port = sockets[0].getsockname()[1]
+        logger.debug(
+            "Локальний SOCKS5-міст запущено на 127.0.0.1:{} -> {}:{}",
+            local_port,
+            upstream.host,
+            upstream.port,
+        )
         yield ProxyConfig(scheme="socks5", host="127.0.0.1", port=local_port)
     finally:
         server.close()
@@ -217,3 +232,5 @@ async def socks5_bridge(upstream: ProxyConfig) -> AsyncGenerator[ProxyConfig]:
             await asyncio.gather(*active_tasks, return_exceptions=True)
         with suppress(OSError):
             await server.wait_closed()
+        if local_port is not None:
+            logger.debug("Локальний SOCKS5-міст зупинено (порт {})", local_port)
