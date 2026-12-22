@@ -35,6 +35,7 @@ from bet365.infrastructure.db.session import SessionFactory, session_factory
 from bet365.infrastructure.logging import configure_logging
 from bet365.infrastructure.partner_api import AiohttpPartnerApiClient
 from bet365.infrastructure.partner_ws import AiohttpPartnerSignalStream
+from bet365.infrastructure.telegram import create_telegram_notifier
 
 app = typer.Typer(add_completion=False)
 
@@ -146,20 +147,28 @@ def _prompt_partner_token(settings: Settings) -> tuple[str, PartnerSettings]:
 
 
 def _run_browser() -> None:
-    try:
-        _run_browser_action(
-            lambda factory, browser, cipher, settings: OpenAccountBrowser(
+    async def _action(
+        factory: SessionFactory,
+        browser: PatchrightBrowser,
+        cipher: FernetCipher,
+        settings: Settings,
+    ) -> None:
+        async with create_telegram_notifier(settings) as notifier:
+            await OpenAccountBrowser(
                 SqlAlchemyAccountRepository(factory),
                 SqlAlchemyBetSignalRepository(factory),
                 browser,
                 cipher,
                 AiohttpPartnerSignalStream(base_url=settings.partner_ws_url),
+                notifier=notifier,
             ).execute(
                 start_url=settings.start_url,
                 stake_amount=settings.stake_amount,
                 max_signal_age_seconds=settings.signal_max_age_seconds,
             )
-        )
+
+    try:
+        _run_browser_action(_action)
     except NoAccountsError:
         _fail(
             "У базі немає акаунтів. Додайте: uv run bet365 add-account <email> <profile_path> [--proxy <proxy>]"
@@ -178,19 +187,27 @@ def test_bet(
         typer.Argument(help="назва вибору (команди) для пошуку у маркеті 1777"),
     ],
 ) -> None:
-    try:
-        _run_browser_action(
-            lambda factory, browser, cipher, settings: SimulateBet(
+    async def _action(
+        factory: SessionFactory,
+        browser: PatchrightBrowser,
+        cipher: FernetCipher,
+        settings: Settings,
+    ) -> None:
+        async with create_telegram_notifier(settings) as notifier:
+            await SimulateBet(
                 SqlAlchemyAccountRepository(factory),
                 browser,
                 cipher,
+                notifier=notifier,
             ).execute(
                 start_url=settings.start_url,
                 bet_url=url,
                 bet_name=bet_name,
                 stake_amount=settings.stake_amount,
             )
-        )
+
+    try:
+        _run_browser_action(_action)
     except NoAccountsError:
         _fail(
             "У базі немає акаунтів. Додайте: uv run bet365 add-account <email> <profile_path> [--proxy <proxy>]"

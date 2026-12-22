@@ -4,10 +4,19 @@ import time
 from dataclasses import dataclass
 from decimal import Decimal
 
+from bet365.application.notifications import (
+    NullNotifier,
+    format_bet_placement_result,
+    format_market_expanded,
+    format_place_bet_clicked,
+    format_selection_clicked,
+    format_stake_entered,
+)
 from bet365.application.ports import (
     BrowserOperationError,
     BrowserSession,
     ElementNotFoundError,
+    Notifier,
 )
 from bet365.domain.bet_signal import BetPlacementStatus
 
@@ -18,6 +27,10 @@ MARKET_SELECTION_SELECTOR = "div"
 MARKET_SELECTION_INDEX = -1
 MARKET_LABEL_SELECTOR = "span"
 MARKET_WAIT_TIMEOUT_MS = 10_000
+MARKET_EXPAND_DIV_SELECTOR = "div:not(:has(*)):visible"
+MARKET_EXPAND_DIV_INDEX = 0
+MARKET_EXPAND_TIMEOUT_MS = 3_000
+MARKET_RETRY_WAIT_TIMEOUT_MS = 5_000
 
 STAKE_INPUT_SELECTOR = (
     ".bsf-StakeBox_StakeValue.bsf-StakeBox_StakeValue-input:visible, "
@@ -106,43 +119,92 @@ async def wait_until_bet_slip_cleared(
     return False
 
 
-async def place_bet(
+async def _find_selection_after_state(
     session: BrowserSession,
+    selection_label: str,
     *,
-    bet_name: str,
-    stake_amount: str,
-) -> BetPlacementResult:
-    if session.is_closed:
-        return BetPlacementResult(status=None, stake_amount=stake_amount)
-
-    selection_label = bet_name.strip()
-    if not selection_label:
-        return BetPlacementResult(
-            status=BetPlacementStatus.SELECTION_NOT_FOUND,
-            stake_amount=stake_amount,
-        )
-
-    has_after = await session.has_pseudo_element(
+    timeout_ms: int,
+) -> bool | None:
+    return await session.has_pseudo_element(
         MARKET_SELECTION_SELECTOR,
         "::after",
         index=MARKET_SELECTION_INDEX,
         container_selector=MARKET_GROUP_SELECTOR,
         has_child_selector=MARKET_LABEL_SELECTOR,
         has_child_exact_text=selection_label,
+        timeout_ms=timeout_ms,
+    )
+
+
+async def place_bet(
+    session: BrowserSession,
+    *,
+    bet_name: str,
+    stake_amount: str,
+    notifier: Notifier | None = None,
+    label: str = "",
+) -> BetPlacementResult:
+    if session.is_closed:
+        return BetPlacementResult(status=None, stake_amount=stake_amount)
+
+    active_notifier = notifier or NullNotifier()
+    selection_label = bet_name.strip()
+    display_label = label or selection_label or "ставка"
+
+    async def _finish(status: BetPlacementStatus) -> BetPlacementResult:
+        if not session.is_closed:
+            await active_notifier.notify(
+                format_bet_placement_result(
+                    display_label,
+                    status,
+                    stake_amount,
+                    slip_timeout_seconds=BET_SLIP_CLEAR_TIMEOUT_SECONDS,
+                )
+            )
+        return BetPlacementResult(status=status, stake_amount=stake_amount)
+
+    if not selection_label:
+        return await _finish(BetPlacementStatus.SELECTION_NOT_FOUND)
+
+    has_after = await _find_selection_after_state(
+        session,
+        selection_label,
         timeout_ms=MARKET_WAIT_TIMEOUT_MS,
     )
     if session.is_closed:
         return BetPlacementResult(status=None, stake_amount=stake_amount)
+
     if has_after is None:
-        return BetPlacementResult(
-            status=BetPlacementStatus.SELECTION_NOT_FOUND,
-            stake_amount=stake_amount,
+        expanded = await session.click_if_visible(
+            MARKET_EXPAND_DIV_SELECTOR,
+            index=MARKET_EXPAND_DIV_INDEX,
+            container_selector=MARKET_GROUP_SELECTOR,
+            has_non_empty_text=True,
+            timeout_ms=MARKET_EXPAND_TIMEOUT_MS,
         )
+        if session.is_closed:
+            return BetPlacementResult(status=None, stake_amount=stake_amount)
+        if expanded:
+            logger.info(
+                "%s: маркет 1777 розкрито - повторний пошук вибору %s",
+                display_label,
+                selection_label,
+            )
+            await active_notifier.notify(
+                format_market_expanded(display_label, selection_label)
+            )
+            has_after = await _find_selection_after_state(
+                session,
+                selection_label,
+                timeout_ms=MARKET_RETRY_WAIT_TIMEOUT_MS,
+            )
+            if session.is_closed:
+                return BetPlacementResult(status=None, stake_amount=stake_amount)
+
+    if has_after is None:
+        return await _finish(BetPlacementStatus.SELECTION_NOT_FOUND)
     if has_after:
-        return BetPlacementResult(
-            status=BetPlacementStatus.SELECTION_BLOCKED,
-            stake_amount=stake_amount,
-        )
+        return await _finish(BetPlacementStatus.SELECTION_BLOCKED)
 
     clicked = await session.click_if_visible(
         MARKET_SELECTION_SELECTOR,
@@ -155,10 +217,11 @@ async def place_bet(
     if session.is_closed:
         return BetPlacementResult(status=None, stake_amount=stake_amount)
     if not clicked:
-        return BetPlacementResult(
-            status=BetPlacementStatus.SELECTION_NOT_FOUND,
-            stake_amount=stake_amount,
-        )
+        return await _finish(BetPlacementStatus.SELECTION_NOT_FOUND)
+
+    await active_notifier.notify(
+        format_selection_clicked(display_label, selection_label)
+    )
 
     try:
         await session.type_text(
@@ -170,13 +233,12 @@ async def place_bet(
     except ElementNotFoundError:
         if session.is_closed:
             return BetPlacementResult(status=None, stake_amount=stake_amount)
-        return BetPlacementResult(
-            status=BetPlacementStatus.STAKE_INPUT_NOT_FOUND,
-            stake_amount=stake_amount,
-        )
+        return await _finish(BetPlacementStatus.STAKE_INPUT_NOT_FOUND)
 
     if session.is_closed:
         return BetPlacementResult(status=None, stake_amount=stake_amount)
+
+    await active_notifier.notify(format_stake_entered(display_label, stake_amount))
 
     placed = await session.click_if_visible(
         PLACE_BET_BUTTON_SELECTOR,
@@ -185,21 +247,14 @@ async def place_bet(
     if session.is_closed:
         return BetPlacementResult(status=None, stake_amount=stake_amount)
     if not placed:
-        return BetPlacementResult(
-            status=BetPlacementStatus.PLACE_BET_BUTTON_NOT_FOUND,
-            stake_amount=stake_amount,
-        )
+        return await _finish(BetPlacementStatus.PLACE_BET_BUTTON_NOT_FOUND)
+
+    await active_notifier.notify(format_place_bet_clicked(display_label, stake_amount))
 
     confirmed = await wait_until_bet_slip_cleared(session)
     if session.is_closed:
         return BetPlacementResult(status=None, stake_amount=stake_amount)
     if not confirmed:
-        return BetPlacementResult(
-            status=BetPlacementStatus.SLIP_TIMEOUT,
-            stake_amount=stake_amount,
-        )
+        return await _finish(BetPlacementStatus.SLIP_TIMEOUT)
 
-    return BetPlacementResult(
-        status=BetPlacementStatus.PLACED,
-        stake_amount=stake_amount,
-    )
+    return await _finish(BetPlacementStatus.PLACED)

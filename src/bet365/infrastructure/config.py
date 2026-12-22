@@ -28,3 +28,5 @@ class Settings(BaseSettings):
     cdp_port_start: int = 9000
     cdp_connect_delay_seconds: float = 5.0
     log_level: str = "INFO"
+    telegram_bot_token: SecretStr = SecretStr("")
+    telegram_chat_id: str = ""

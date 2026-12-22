@@ -9,11 +9,19 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from bet365.application.notifications import (
+    NullNotifier,
+    format_login_aborted,
+    format_login_succeeded,
+    format_manual_login_required,
+    format_start_page_opened,
+)
 from bet365.application.ports import (
     BrowserLauncher,
     BrowserOperationError,
     BrowserSession,
     ElementNotFoundError,
+    Notifier,
     SecretCipher,
 )
 from bet365.domain.account import Account, apply_bet365_domain
@@ -208,7 +216,9 @@ async def open_and_login_account(
     account: Account,
     cipher: SecretCipher,
     start_url: str,
+    notifier: Notifier | None = None,
 ) -> AccountSessionData | None:
+    active_notifier = notifier or NullNotifier()
     password = cipher.decrypt(account.encrypted_password)
     target_start_url = apply_bet365_domain(start_url, account.domain)
     navigation_steps = (GOOGLE_HOME_URL, GOOGLE_SEARCH_URL, target_start_url)
@@ -216,6 +226,11 @@ async def open_and_login_account(
         await session.open_page(url)
         if index < len(navigation_steps) - 1:
             await asyncio.sleep(random.uniform(*STEP_DELAY_RANGE_SECONDS))
+
+    if not session.is_closed:
+        await active_notifier.notify(
+            format_start_page_opened(account.email, target_start_url)
+        )
 
     await session.click_if_visible(
         COOKIE_ACCEPT_BUTTON_SELECTOR,
@@ -266,18 +281,24 @@ async def ensure_account_logged_in(
     account: Account,
     cipher: SecretCipher,
     start_url: str,
+    notifier: Notifier | None = None,
 ) -> AccountSessionData | None:
+    active_notifier = notifier or NullNotifier()
     account_data = await open_and_login_account(
         session,
         account=account,
         cipher=cipher,
         start_url=start_url,
+        notifier=active_notifier,
     )
+    manual_login = False
     if account_data is None and not session.is_closed:
+        manual_login = True
         logger.warning(
             "Не вдалося виконати автоматичний логін для акаунта: %s - очікування ручного входу",
             account.email,
         )
+        await active_notifier.notify(format_manual_login_required(account.email))
         account_data = await wait_for_manual_login(session, account.email)
 
     if account_data is not None and not session.is_closed:
@@ -286,4 +307,13 @@ async def ensure_account_logged_in(
             account_data.email,
             account_data.balance,
         )
+        await active_notifier.notify(
+            format_login_succeeded(
+                account_data.email,
+                account_data.balance,
+                manual=manual_login,
+            )
+        )
+    elif account_data is None:
+        await active_notifier.notify(format_login_aborted(account.email))
     return account_data

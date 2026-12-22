@@ -42,6 +42,8 @@ class BrowserLaunchError(Exception):
     pass
 
 
+_NON_EMPTY_TEXT_PATTERN = re.compile(r"\S")
+
 _PROFILE_DISABLED_PREFS: dict[str, bool] = {
     "password_manager_enabled": False,
     "password_manager_leak_detection": False,
@@ -309,6 +311,7 @@ class PatchrightSession:
         container_index: int = 0,
         has_child_selector: str | None = None,
         has_child_exact_text: str | None = None,
+        has_non_empty_text: bool = False,
     ) -> Locator:
         root = self._resolve_root(page, container_selector, container_index)
         locator = root.locator(selector)
@@ -324,6 +327,8 @@ class PatchrightSession:
             locator = locator.filter(has=child)
         elif exact_pattern is not None:
             locator = locator.filter(has_text=exact_pattern)
+        if has_non_empty_text:
+            locator = locator.filter(has_text=_NON_EMPTY_TEXT_PATTERN)
         return locator.nth(index)
 
     async def _prepare_target(
@@ -338,6 +343,7 @@ class PatchrightSession:
         delay_before_click: tuple[float, float] | None,
         has_child_selector: str | None = None,
         has_child_exact_text: str | None = None,
+        has_non_empty_text: bool = False,
     ) -> Locator | None:
         target = self._resolve_locator(
             page,
@@ -347,6 +353,7 @@ class PatchrightSession:
             container_index=container_index,
             has_child_selector=has_child_selector,
             has_child_exact_text=has_child_exact_text,
+            has_non_empty_text=has_non_empty_text,
         )
         try:
             await target.wait_for(state="visible", timeout=timeout_ms)
@@ -375,6 +382,7 @@ class PatchrightSession:
         container_index: int = 0,
         has_child_selector: str | None = None,
         has_child_exact_text: str | None = None,
+        has_non_empty_text: bool = False,
         timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS,
         delay_before_click: tuple[float, float] | None = DEFAULT_CLICK_DELAY_SECONDS,
     ) -> None:
@@ -387,6 +395,7 @@ class PatchrightSession:
                 container_index=container_index,
                 has_child_selector=has_child_selector,
                 has_child_exact_text=has_child_exact_text,
+                has_non_empty_text=has_non_empty_text,
                 timeout_ms=timeout_ms,
                 delay_before_click=delay_before_click,
             )
@@ -410,6 +419,7 @@ class PatchrightSession:
         container_index: int = 0,
         has_child_selector: str | None = None,
         has_child_exact_text: str | None = None,
+        has_non_empty_text: bool = False,
         timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS,
         delay_before_click: tuple[float, float] | None = DEFAULT_CLICK_DELAY_SECONDS,
     ) -> bool:
@@ -423,6 +433,7 @@ class PatchrightSession:
                 container_index=container_index,
                 has_child_selector=has_child_selector,
                 has_child_exact_text=has_child_exact_text,
+                has_non_empty_text=has_non_empty_text,
                 timeout_ms=timeout_ms,
                 delay_before_click=delay_before_click,
             )

@@ -35,6 +35,7 @@ class BrowserSession(Protocol):
         container_index: int = 0,
         has_child_selector: str | None = None,
         has_child_exact_text: str | None = None,
+        has_non_empty_text: bool = False,
         timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS,
         delay_before_click: tuple[float, float] | None = DEFAULT_CLICK_DELAY_SECONDS,
     ) -> None: ...
@@ -48,6 +49,7 @@ class BrowserSession(Protocol):
         container_index: int = 0,
         has_child_selector: str | None = None,
         has_child_exact_text: str | None = None,
+        has_non_empty_text: bool = False,
         timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS,
         delay_before_click: tuple[float, float] | None = DEFAULT_CLICK_DELAY_SECONDS,
     ) -> bool: ...
@@ -135,3 +137,7 @@ class PartnerSignalStream(Protocol):
         api_token: str,
         systems: tuple[int, ...] = (),
     ) -> AsyncIterator[PartnerStreamEvent]: ...
+
+
+class Notifier(Protocol):
+    async def notify(self, message: str) -> None: ...
