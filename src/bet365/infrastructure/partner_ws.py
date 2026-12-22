@@ -43,6 +43,10 @@ class PartnerWsFrameError(PartnerApiError):
     pass
 
 
+class PartnerWsRetryableError(PartnerApiError):
+    pass
+
+
 def _build_ws_bets_url(base_url: str) -> str:
     parts = urlsplit(base_url.rstrip("/"))
     scheme_map = {
@@ -79,6 +83,14 @@ def _optional_str(value: object, field: str) -> str | None:
     if value is None:
         return None
     return _require_str(value, field)
+
+
+def _optional_non_empty_str(value: object, field: str) -> str | None:
+    raw = _optional_str(value, field)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    return stripped or None
 
 
 def _optional_float(value: object, field: str) -> float | None:
@@ -137,7 +149,7 @@ def _parse_bet_signal(value: object) -> BetSignal:
         bet_name=_require_str(value.get("bet_name"), "data.bet_name"),
         odds=_optional_float(value.get("odds"), "data.odds"),
         min_odds=_optional_float(value.get("min_odds"), "data.min_odds"),
-        bet_link=_optional_str(value.get("bet_link"), "data.bet_link"),
+        bet_link=_optional_non_empty_str(value.get("bet_link"), "data.bet_link"),
         system=_parse_system(value.get("system")),
         result=_parse_result(value.get("result")),
         created_at=_parse_datetime(value.get("created_at"), "data.created_at"),
@@ -146,7 +158,7 @@ def _parse_bet_signal(value: object) -> BetSignal:
 
 def _parse_text_frame(
     raw_data: str,
-) -> StreamConnectedEvent | StreamBetEvent | str:
+) -> StreamConnectedEvent | StreamBetEvent:
     try:
         payload = json.loads(raw_data)
     except json.JSONDecodeError as error:
@@ -188,7 +200,8 @@ def _parse_text_frame(
                 message = str(raw_message)
         if code in FATAL_ERROR_CODES:
             raise PartnerStreamFatalError(message, code=code)
-        return f"{message} ({code})" if code else message
+        detail = f"{message} ({code})" if code else message
+        raise PartnerWsRetryableError(detail, code=code)
 
     raise PartnerWsFrameError(f"Невідомий тип WebSocket-фрейму: {frame_type!r}")
 
@@ -216,7 +229,6 @@ class AiohttpPartnerSignalStream:
 
         async with aiohttp.ClientSession(timeout=timeout) as http_session:
             while True:
-                pending_retry_reason: str | None = None
                 try:
                     logger.debug("Підключення до WebSocket: {}", url)
                     async with http_session.ws_connect(
@@ -238,11 +250,7 @@ class AiohttpPartnerSignalStream:
 
                                 if isinstance(parsed, StreamConnectedEvent):
                                     delay = INITIAL_RECONNECT_DELAY_SECONDS
-                                    yield parsed
-                                elif isinstance(parsed, StreamBetEvent):
-                                    yield parsed
-                                else:
-                                    pending_retry_reason = parsed
+                                yield parsed
                             elif msg.type == aiohttp.WSMsgType.BINARY:
                                 logger.warning(
                                     "Пропущено неочікуваний бінарний WebSocket-фрейм ({} байтів)",
@@ -256,12 +264,12 @@ class AiohttpPartnerSignalStream:
                                 break
                             elif msg.type == aiohttp.WSMsgType.ERROR:
                                 ws_error = ws.exception()
-                                pending_retry_reason = (
+                                message = (
                                     str(ws_error)
                                     if ws_error is not None
                                     else "Помилка WebSocket-з'єднання"
                                 )
-                                break
+                                raise PartnerWsRetryableError(message) from ws_error
 
                         close_code = ws.close_code
                         if close_code in FATAL_WS_CLOSE_CODES:
@@ -269,13 +277,15 @@ class AiohttpPartnerSignalStream:
                                 f"WebSocket закрито сервером з кодом {close_code}",
                                 code=str(close_code),
                             )
-                        reason = pending_retry_reason or (
+                        reason = (
                             f"WebSocket закрито (код {close_code})"
                             if close_code is not None
                             else "WebSocket-з'єднання розірвано"
                         )
                 except PartnerStreamFatalError:
                     raise
+                except PartnerWsRetryableError as error:
+                    reason = error.message
                 except aiohttp.WSServerHandshakeError as error:
                     if error.status in FATAL_HTTP_STATUSES:
                         raise PartnerStreamFatalError(

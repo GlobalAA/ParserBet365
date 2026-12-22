@@ -1,6 +1,5 @@
+import logging
 from pathlib import Path
-
-from loguru import logger
 
 from bet365.application.ports import BrowserLauncher, SecretCipher
 from bet365.domain.account import (
@@ -9,6 +8,8 @@ from bet365.domain.account import (
     AccountRepository,
 )
 from bet365.domain.proxy import parse_proxy
+
+logger = logging.getLogger(__name__)
 
 PROXY_CHECK_URL = "https://2ip.io"
 
@@ -34,7 +35,7 @@ class TestAccountProxy:
         profile_dir = Path(account.profile_path)
         proxy = parse_proxy(self._cipher.decrypt(account.encrypted_proxy))
         logger.info(
-            "Перевірка проксі {} для акаунта {} на {}",
+            "Перевірка проксі %s для акаунта %s на %s",
             proxy.masked_url(),
             account.email,
             PROXY_CHECK_URL,

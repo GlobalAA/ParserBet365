@@ -1,14 +1,14 @@
 import asyncio
+import logging
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Self
 
-from loguru import logger
-
 from bet365.application.bet_slip import (
+    BET_SLIP_CLEAR_TIMEOUT_SECONDS,
     is_bet_slip_active,
-    log_bet_preparation,
-    prepare_bet_slip,
+    log_bet_placement,
+    place_bet,
     wait_until_bet_slip_cleared,
 )
 from bet365.application.ports import (
@@ -18,6 +18,8 @@ from bet365.application.ports import (
 )
 from bet365.domain.account import apply_bet365_domain
 from bet365.domain.bet_signal import (
+    DEFAULT_MAX_SIGNAL_AGE_SECONDS,
+    BetPlacementStatus,
     BetSignal,
     BetSignalRepository,
     BetSignalStorageError,
@@ -29,6 +31,8 @@ from bet365.domain.bet_signal import (
     StreamReconnectingEvent,
 )
 from bet365.domain.partner_api import PartnerApiError, PartnerSystem
+
+logger = logging.getLogger(__name__)
 
 
 def _format_systems(systems: tuple[PartnerSystem, ...]) -> str:
@@ -62,6 +66,7 @@ class BetSignalWatcher:
         session: BrowserSession,
         bet_repository: BetSignalRepository,
         signal_stream: PartnerSignalStream,
+        max_signal_age_seconds: int = DEFAULT_MAX_SIGNAL_AGE_SECONDS,
     ) -> None:
         self._account_id = account_id
         self._account_domain = account_domain
@@ -71,6 +76,7 @@ class BetSignalWatcher:
         self._session = session
         self._bet_repository = bet_repository
         self._signal_stream = signal_stream
+        self._max_signal_age_seconds = max_signal_age_seconds
         self._login_ready = asyncio.Event()
         self._link_queue: asyncio.Queue[int] = asyncio.Queue()
         self._pending_signals: dict[int, BetSignal] = {}
@@ -85,8 +91,9 @@ class BetSignalWatcher:
             return
         error = task.exception()
         if error is not None:
-            logger.opt(exception=error).error(
-                "Фонова задача BetSignalWatcher завершилася з помилкою"
+            logger.error(
+                "Фонова задача BetSignalWatcher завершилася з помилкою",
+                exc_info=error,
             )
 
     async def __aenter__(self) -> Self:
@@ -105,6 +112,23 @@ class BetSignalWatcher:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
 
+    async def _record_expired_signal(
+        self,
+        signal: BetSignal,
+        now: datetime,
+    ) -> None:
+        await self._bet_repository.record_placement(
+            self._account_id,
+            signal.id,
+            BetPlacementStatus.EXPIRED,
+        )
+        logger.info(
+            "Сигнал #%s пропущено - застарів (%.0f с > %s с)",
+            signal.id,
+            signal.age_seconds(now),
+            self._max_signal_age_seconds,
+        )
+
     async def _consume_stream(self) -> None:
         try:
             async for event in self._signal_stream.stream_bets(
@@ -121,7 +145,7 @@ class BetSignalWatcher:
             if not self._session.is_closed:
                 code_suffix = f" ({error.code})" if error.code else ""
                 logger.error(
-                    "Фатальна помилка WebSocket{}: {}",
+                    "Фатальна помилка WebSocket%s: %s",
                     code_suffix,
                     error.message,
                 )
@@ -133,12 +157,12 @@ class BetSignalWatcher:
         match event:
             case StreamConnectedEvent(systems=systems):
                 logger.info(
-                    "WebSocket підключено | Системи: {}",
+                    "WebSocket підключено | Системи: %s",
                     _format_systems(systems),
                 )
             case StreamReconnectingEvent(reason=reason, delay_seconds=delay_seconds):
                 logger.warning(
-                    "WebSocket відключено ({}) - повторне підключення через {:.0f} с",
+                    "WebSocket відключено (%s) - повторне підключення через %.0f с",
                     reason,
                     delay_seconds,
                 )
@@ -148,17 +172,17 @@ class BetSignalWatcher:
     async def _handle_bet_event(
         self, kind: BetStreamEventKind, signal: BetSignal
     ) -> None:
-        opened_at = await self._bet_repository.upsert(self._account_id, signal)
+        state = await self._bet_repository.upsert(self._account_id, signal)
         if self._session.is_closed:
             return
-        logger.info("{}", _format_bet_signal(kind, signal))
+        logger.info("%s", _format_bet_signal(kind, signal))
 
         existing = self._pending_signals.get(signal.id)
         if existing is not None:
-            if signal.result is not None or opened_at is not None:
+            if signal.result is not None or state.is_handled:
                 self._pending_signals.pop(signal.id, None)
                 logger.info(
-                    "Сигнал #{} знято з черги до відкриття (вже розраховано або відкрито)",
+                    "Сигнал #%s знято з черги до відкриття (вже розраховано або оброблено)",
                     signal.id,
                 )
                 return
@@ -170,7 +194,12 @@ class BetSignalWatcher:
             return
 
         raw_link = (signal.bet_link or "").strip()
-        if not raw_link or signal.result is not None or opened_at is not None:
+        if not raw_link or signal.result is not None or state.is_handled:
+            return
+
+        now = datetime.now(UTC)
+        if signal.is_expired(now, self._max_signal_age_seconds):
+            await self._record_expired_signal(signal, now)
             return
 
         self._pending_signals[signal.id] = signal
@@ -194,7 +223,7 @@ class BetSignalWatcher:
                 ):
                     if not self._session.is_closed:
                         logger.exception(
-                            "Помилка обробки сигналу #{} у браузері",
+                            "Помилка обробки сигналу #%s у браузері",
                             signal_id,
                         )
                 finally:
@@ -204,21 +233,51 @@ class BetSignalWatcher:
                 logger.exception("Неочікувана зупинка фонової черги відкриття сигналів")
 
     async def _process_queued_signal(self, signal_id: int) -> None:
-        if signal_id not in self._pending_signals:
+        queued_signal = self._pending_signals.get(signal_id)
+        if queued_signal is None:
+            return
+        if queued_signal.result is not None:
+            self._pending_signals.pop(signal_id, None)
             return
 
-        # Чекаємо завершення попереднього купона, щоб не скинути вкладку і не зібрати експрес
+        now = datetime.now(UTC)
+        if queued_signal.is_expired(now, self._max_signal_age_seconds):
+            self._pending_signals.pop(signal_id, None)
+            await self._record_expired_signal(queued_signal, now)
+            return
+
+        # Чекаємо завершення попереднього купона до 20 с, щоб не скинути вкладку і не зібрати експрес
         if await is_bet_slip_active(self._session):
             logger.info(
-                "Купон активний - очікування його закриття перед відкриттям матчу #{}",
+                "Купон активний - очікування його закриття (до %.0f с) перед відкриттям матчу #%s",
+                BET_SLIP_CLEAR_TIMEOUT_SECONDS,
                 signal_id,
             )
-            await wait_until_bet_slip_cleared(self._session)
+            cleared = await wait_until_bet_slip_cleared(self._session)
             if self._session.is_closed:
+                return
+            if not cleared:
+                skipped = self._pending_signals.pop(signal_id, None)
+                if skipped is not None and skipped.result is None:
+                    await self._bet_repository.record_placement(
+                        self._account_id,
+                        skipped.id,
+                        BetPlacementStatus.SLIP_BUSY,
+                    )
+                    logger.warning(
+                        "Купон досі активний після %.0f с (поле суми видиме) - сигнал #%s пропущено, щоб не зібрати експрес",
+                        BET_SLIP_CLEAR_TIMEOUT_SECONDS,
+                        skipped.id,
+                    )
                 return
 
         signal = self._pending_signals.pop(signal_id, None)
         if signal is None or signal.result is not None:
+            return
+
+        now = datetime.now(UTC)
+        if signal.is_expired(now, self._max_signal_age_seconds):
+            await self._record_expired_signal(signal, now)
             return
 
         raw_link = (signal.bet_link or "").strip()
@@ -236,17 +295,29 @@ class BetSignalWatcher:
                 signal.id,
                 datetime.now(UTC),
             )
-            logger.info("Відкрито матч #{}: {}", signal.id, target_url)
+            logger.info("Відкрито матч #%s: %s", signal.id, target_url)
 
-            result = await prepare_bet_slip(
+            result = await place_bet(
                 self._session,
                 bet_name=signal.bet_name,
                 stake_amount=self._stake_amount,
             )
-            if not self._session.is_closed:
-                log_bet_preparation(
-                    f"Ставка #{signal.id} ({signal.bet_name})",
-                    result,
+            if result.status is not None:
+                placed_at = (
+                    datetime.now(UTC)
+                    if result.status is BetPlacementStatus.PLACED
+                    else None
                 )
+                await self._bet_repository.record_placement(
+                    self._account_id,
+                    signal.id,
+                    result.status,
+                    placed_at=placed_at,
+                )
+                if not self._session.is_closed:
+                    log_bet_placement(
+                        f"Ставка #{signal.id} ({signal.bet_name})",
+                        result,
+                    )
         finally:
             self._active_signal_id = None

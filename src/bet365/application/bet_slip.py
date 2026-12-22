@@ -1,15 +1,17 @@
 import asyncio
+import logging
+import time
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal
-
-from loguru import logger
 
 from bet365.application.ports import (
     BrowserOperationError,
     BrowserSession,
     ElementNotFoundError,
 )
+from bet365.domain.bet_signal import BetPlacementStatus
+
+logger = logging.getLogger(__name__)
 
 MARKET_GROUP_SELECTOR = "div[data-market-group-id='1777']"
 MARKET_SELECTION_SELECTOR = "div"
@@ -28,20 +30,12 @@ PLACE_BET_BUTTON_SELECTOR = (
 )
 PLACE_BET_BUTTON_TIMEOUT_MS = 5_000
 BET_SLIP_CLEAR_POLL_SECONDS = 0.5
-
-type BetPreparationStatus = Literal[
-    "bet_placed",
-    "selection_not_found",
-    "selection_blocked",
-    "stake_input_not_found",
-    "place_bet_button_not_found",
-    "session_closed",
-]
+BET_SLIP_CLEAR_TIMEOUT_SECONDS = 20.0
 
 
 @dataclass(frozen=True)
-class BetPreparationResult:
-    status: BetPreparationStatus
+class BetPlacementResult:
+    status: BetPlacementStatus | None
     stake_amount: str
 
 
@@ -53,28 +47,37 @@ def format_stake_amount(amount: Decimal) -> str:
     return text
 
 
-def log_bet_preparation(label: str, result: BetPreparationResult) -> None:
-    if result.status == "bet_placed":
-        logger.info(
-            "{}: обрано, введено суму {} та натиснуто кнопку розміщення ставки",
-            label,
-            result.stake_amount,
-        )
-    elif result.status == "selection_not_found":
-        logger.warning("{}: блок вибору не знайдено у маркеті 1777", label)
-    elif result.status == "selection_blocked":
-        logger.warning(
-            "{}: зробити ставку неможливо - вибір заблоковано (наявний ::after)",
-            label,
-        )
-    elif result.status == "stake_input_not_found":
-        logger.warning("{}: поле суми (StakeValue) не знайдено", label)
-    elif result.status == "place_bet_button_not_found":
-        logger.warning(
-            "{}: суму {} введено, але кнопку розміщення ставки (PlaceBetButton_TopRow) не знайдено",
-            label,
-            result.stake_amount,
-        )
+def log_bet_placement(label: str, result: BetPlacementResult) -> None:
+    match result.status:
+        case BetPlacementStatus.PLACED:
+            logger.info(
+                "%s: ставку на суму %s підтверджено (поле суми зникло з купона)",
+                label,
+                result.stake_amount,
+            )
+        case BetPlacementStatus.SELECTION_NOT_FOUND:
+            logger.warning("%s: блок вибору не знайдено у маркеті 1777", label)
+        case BetPlacementStatus.SELECTION_BLOCKED:
+            logger.warning(
+                "%s: зробити ставку неможливо - вибір заблоковано (наявний ::after)",
+                label,
+            )
+        case BetPlacementStatus.STAKE_INPUT_NOT_FOUND:
+            logger.warning("%s: поле суми (StakeValue) не знайдено", label)
+        case BetPlacementStatus.PLACE_BET_BUTTON_NOT_FOUND:
+            logger.warning(
+                "%s: суму %s введено, але кнопку розміщення ставки (PlaceBetButton_TopRow) не знайдено",
+                label,
+                result.stake_amount,
+            )
+        case BetPlacementStatus.SLIP_TIMEOUT:
+            logger.warning(
+                "%s: кнопку ставки натиснуто, але поле суми досі видиме після %.0f с",
+                label,
+                BET_SLIP_CLEAR_TIMEOUT_SECONDS,
+            )
+        case _:
+            return
 
 
 async def is_bet_slip_active(session: BrowserSession) -> bool:
@@ -84,30 +87,38 @@ async def is_bet_slip_active(session: BrowserSession) -> bool:
         return await session.count(STAKE_INPUT_SELECTOR) > 0
     except (BrowserOperationError, OSError) as error:
         if not session.is_closed:
-            logger.debug("Тимчасова помилка перевірки стану купона: {}", error)
+            logger.debug("Тимчасова помилка перевірки стану купона: %s", error)
         return False
 
 
-async def wait_until_bet_slip_cleared(session: BrowserSession) -> None:
+async def wait_until_bet_slip_cleared(
+    session: BrowserSession,
+    *,
+    timeout_seconds: float = BET_SLIP_CLEAR_TIMEOUT_SECONDS,
+) -> bool:
+    deadline = time.monotonic() + timeout_seconds
     while not session.is_closed:
         if not await is_bet_slip_active(session):
-            return
+            return True
+        if time.monotonic() >= deadline:
+            return False
         await asyncio.sleep(BET_SLIP_CLEAR_POLL_SECONDS)
+    return False
 
 
-async def prepare_bet_slip(
+async def place_bet(
     session: BrowserSession,
     *,
     bet_name: str,
     stake_amount: str,
-) -> BetPreparationResult:
+) -> BetPlacementResult:
     if session.is_closed:
-        return BetPreparationResult(status="session_closed", stake_amount=stake_amount)
+        return BetPlacementResult(status=None, stake_amount=stake_amount)
 
     selection_label = bet_name.strip()
     if not selection_label:
-        return BetPreparationResult(
-            status="selection_not_found",
+        return BetPlacementResult(
+            status=BetPlacementStatus.SELECTION_NOT_FOUND,
             stake_amount=stake_amount,
         )
 
@@ -121,15 +132,15 @@ async def prepare_bet_slip(
         timeout_ms=MARKET_WAIT_TIMEOUT_MS,
     )
     if session.is_closed:
-        return BetPreparationResult(status="session_closed", stake_amount=stake_amount)
+        return BetPlacementResult(status=None, stake_amount=stake_amount)
     if has_after is None:
-        return BetPreparationResult(
-            status="selection_not_found",
+        return BetPlacementResult(
+            status=BetPlacementStatus.SELECTION_NOT_FOUND,
             stake_amount=stake_amount,
         )
     if has_after:
-        return BetPreparationResult(
-            status="selection_blocked",
+        return BetPlacementResult(
+            status=BetPlacementStatus.SELECTION_BLOCKED,
             stake_amount=stake_amount,
         )
 
@@ -142,10 +153,10 @@ async def prepare_bet_slip(
         timeout_ms=MARKET_WAIT_TIMEOUT_MS,
     )
     if session.is_closed:
-        return BetPreparationResult(status="session_closed", stake_amount=stake_amount)
+        return BetPlacementResult(status=None, stake_amount=stake_amount)
     if not clicked:
-        return BetPreparationResult(
-            status="selection_not_found",
+        return BetPlacementResult(
+            status=BetPlacementStatus.SELECTION_NOT_FOUND,
             stake_amount=stake_amount,
         )
 
@@ -158,28 +169,37 @@ async def prepare_bet_slip(
         )
     except ElementNotFoundError:
         if session.is_closed:
-            return BetPreparationResult(
-                status="session_closed",
-                stake_amount=stake_amount,
-            )
-        return BetPreparationResult(
-            status="stake_input_not_found",
+            return BetPlacementResult(status=None, stake_amount=stake_amount)
+        return BetPlacementResult(
+            status=BetPlacementStatus.STAKE_INPUT_NOT_FOUND,
             stake_amount=stake_amount,
         )
 
     if session.is_closed:
-        return BetPreparationResult(status="session_closed", stake_amount=stake_amount)
+        return BetPlacementResult(status=None, stake_amount=stake_amount)
 
     placed = await session.click_if_visible(
         PLACE_BET_BUTTON_SELECTOR,
         timeout_ms=PLACE_BET_BUTTON_TIMEOUT_MS,
     )
     if session.is_closed:
-        return BetPreparationResult(status="session_closed", stake_amount=stake_amount)
+        return BetPlacementResult(status=None, stake_amount=stake_amount)
     if not placed:
-        return BetPreparationResult(
-            status="place_bet_button_not_found",
+        return BetPlacementResult(
+            status=BetPlacementStatus.PLACE_BET_BUTTON_NOT_FOUND,
             stake_amount=stake_amount,
         )
 
-    return BetPreparationResult(status="bet_placed", stake_amount=stake_amount)
+    confirmed = await wait_until_bet_slip_cleared(session)
+    if session.is_closed:
+        return BetPlacementResult(status=None, stake_amount=stake_amount)
+    if not confirmed:
+        return BetPlacementResult(
+            status=BetPlacementStatus.SLIP_TIMEOUT,
+            stake_amount=stake_amount,
+        )
+
+    return BetPlacementResult(
+        status=BetPlacementStatus.PLACED,
+        stake_amount=stake_amount,
+    )

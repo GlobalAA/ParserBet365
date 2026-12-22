@@ -4,6 +4,8 @@ from pathlib import Path
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from bet365.domain.bet_signal import DEFAULT_MAX_SIGNAL_AGE_SECONDS
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -18,6 +20,10 @@ class Settings(BaseSettings):
     partner_ws_url: str = "wss://aibetting.live"
     start_url: str = "https://www.bet365.com/#/IP/B1"
     stake_amount: Decimal = Field(default=Decimal(20), gt=0)
+    signal_max_age_seconds: int = Field(
+        default=DEFAULT_MAX_SIGNAL_AGE_SECONDS,
+        gt=0,
+    )
     chrome_path: Path | None = None
     cdp_port_start: int = 9000
     cdp_connect_delay_seconds: float = 5.0

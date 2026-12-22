@@ -11,8 +11,10 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
+from sqlalchemy import Enum as SqlEnum
 from sqlalchemy.orm import Mapped, mapped_column
 
+from bet365.domain.bet_signal import BetPlacementStatus
 from bet365.infrastructure.db.base import Base
 
 
@@ -72,12 +74,23 @@ class BetSignalModel(Base):
     opened_at: Mapped[datetime | None] = mapped_column(
         DateTime, nullable=True, default=None
     )
+    placement_status: Mapped[BetPlacementStatus | None] = mapped_column(
+        SqlEnum(
+            BetPlacementStatus,
+            name="bet_placement_status",
+            values_callable=lambda enum_cls: [item.value for item in enum_cls],
+        ),
+        nullable=True,
+        default=None,
+    )
+    placed_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, default=None
+    )
     created_at: Mapped[datetime] = mapped_column(
         default=_naive_utc_now,
         server_default=func.now(),
     )
     updated_at: Mapped[datetime] = mapped_column(
         default=_naive_utc_now,
-        onupdate=_naive_utc_now,
         server_default=func.now(),
     )

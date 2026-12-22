@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import random
 import re
 import time
@@ -7,8 +8,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-
-from loguru import logger
 
 from bet365.application.ports import (
     BrowserLauncher,
@@ -19,6 +18,8 @@ from bet365.application.ports import (
 )
 from bet365.domain.account import Account, apply_bet365_domain
 from bet365.domain.proxy import parse_proxy
+
+logger = logging.getLogger(__name__)
 
 GOOGLE_HOME_URL = "https://www.google.com"
 GOOGLE_SEARCH_URL = "https://www.google.com/search?q=bet365"
@@ -247,7 +248,7 @@ async def wait_for_manual_login(
             if session.is_closed:
                 return None
             logger.debug(
-                "Тимчасова помилка під час очікування ручного входу: {}",
+                "Тимчасова помилка під час очікування ручного входу: %s",
                 error,
             )
             account_data = None
@@ -257,3 +258,32 @@ async def wait_for_manual_login(
         await asyncio.sleep(MANUAL_LOGIN_POLL_INTERVAL_SECONDS)
 
     return None
+
+
+async def ensure_account_logged_in(
+    session: BrowserSession,
+    *,
+    account: Account,
+    cipher: SecretCipher,
+    start_url: str,
+) -> AccountSessionData | None:
+    account_data = await open_and_login_account(
+        session,
+        account=account,
+        cipher=cipher,
+        start_url=start_url,
+    )
+    if account_data is None and not session.is_closed:
+        logger.warning(
+            "Не вдалося виконати автоматичний логін для акаунта: %s - очікування ручного входу",
+            account.email,
+        )
+        account_data = await wait_for_manual_login(session, account.email)
+
+    if account_data is not None and not session.is_closed:
+        logger.info(
+            "Залогінений акаунт: %s | Баланс: %s",
+            account_data.email,
+            account_data.balance,
+        )
+    return account_data

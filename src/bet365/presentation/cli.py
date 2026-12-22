@@ -157,6 +157,7 @@ def _run_browser() -> None:
             ).execute(
                 start_url=settings.start_url,
                 stake_amount=settings.stake_amount,
+                max_signal_age_seconds=settings.signal_max_age_seconds,
             )
         )
     except NoAccountsError:
